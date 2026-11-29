@@ -3,9 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import {
-  Clock,
   Plus,
-  Search,
   Sparkles,
   Upload,
   HardDrive,
@@ -19,7 +17,6 @@ import {
   BookOpen,
   User,
   Layout,
-  GraduationCap,
   Eye,
   Volume2,
   VolumeX,
@@ -33,12 +30,20 @@ import {
   MessageSquare,
   Cpu,
   Boxes,
+  Send,
+  Square,
+  Satellite,
+  Users,
+  Wrench,
 } from "lucide-react";
 import "./App.css";
 import {
   CloudBrainService,
+  fetchGeminiLiveModels,
   getVerifiedDashboardModels,
   incrementUsageTelemetry,
+  loadAIProviders,
+  saveAIProviders,
   VerifiedDashboardModel,
 } from "./services/cloudBrain";
 import { useUiStrings } from "./i18n/uiStrings";
@@ -74,7 +79,27 @@ import {
 } from "./services/workshopBuilder";
 import { ActionPayload, executeActionIntent } from "./services/actionExecutor";
 import { ActionResultCard } from "./components/ActionResultCard";
-import { runAutonomousAgent, shouldUseAutonomousAgent, UiActionArgs } from "./services/autonomousAgent";
+import { AgentStepLog, runAutonomousAgent, shouldUseAutonomousAgent, UiActionArgs } from "./services/autonomousAgent";
+import { useAngelVoice } from "./hooks/useAngelVoice";
+import { AngelLiveAtlasModule } from "./components/AngelLiveAtlasModule";
+import { AngelTeamWorkspace } from "./components/AngelTeamWorkspace";
+import { AngelToolsSuite } from "./components/AngelToolsSuite";
+import { AngelToolsHub } from "./components/AngelToolsHub";
+import { AngelTopLeftWeatherClock } from "./components/AngelTopLeftWeatherClock";
+import {
+  loadMorningYoutubeRoutine,
+  saveMorningYoutubeRoutine,
+  triggerMorningYoutubeRoutine,
+} from "./services/angelYoutubeRoutine";
+import {
+  executeGatedWindowsHelper,
+  WINDOWS_MOD_PATTERNS,
+  WINDOWS_QUICK_SHORTCUTS,
+  WindowsModPattern,
+} from "./services/angelWindowsPatterns";
+import { runInvestigationResearch, runTeamOrchestrator, shouldActivateTeamOrchestrator } from "./services/angelSwarmOrchestrator";
+import { shouldUsePmTeamWorkflow } from "./services/angelTeamWorkflow";
+import { tryHandleLocalTimeOrDate } from "./utils/quickUtilities";
 
 interface ChatMessage {
   id: string;
@@ -84,6 +109,7 @@ interface ChatMessage {
   actionExecuted?: string;
   actionPayload?: ActionPayload;
   agentStep?: string;
+  agentLogs?: AgentStepLog[];
 }
 
 interface ThreatAlertPayload {
@@ -120,6 +146,51 @@ export default function App() {
   const [showLibraryModal, setShowLibraryModal] = useState(false);
   const [showSearchModal, setShowSearchModal] = useState(false);
   const [showAccountModal, setShowAccountModal] = useState(false);
+  const [showAtlasModule, setShowAtlasModule] = useState(false);
+  const [showTeamBoard, setShowTeamBoard] = useState(false);
+  const [showToolsSuite, setShowToolsSuite] = useState(false);
+  const [showResourcesHub, setShowResourcesHub] = useState(false);
+  const [pendingWinMod, setPendingWinMod] = useState<WindowsModPattern | null>(null);
+  const [winModOutput, setWinModOutput] = useState("");
+
+  useEffect(() => {
+    const onShortcut = (e: KeyboardEvent) => {
+      if (e.ctrlKey && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setShowSearchModal(true);
+      } else if (e.altKey && e.key.toLowerCase() === "w") {
+        e.preventDefault();
+        setWorkspaceMode("workshop");
+      } else if (e.altKey && e.key.toLowerCase() === "t") {
+        e.preventDefault();
+        setShowTeamBoard(true);
+      } else if (e.altKey && e.key.toLowerCase() === "m") {
+        e.preventDefault();
+        setShowAtlasModule(true);
+      }
+    };
+    window.addEventListener("keydown", onShortcut);
+    return () => window.removeEventListener("keydown", onShortcut);
+  }, []);
+
+  // Daily Morning YouTube Audio Routine Scheduler (Auto-trigger at configured HH:MM)
+  useEffect(() => {
+    const checkRoutine = () => {
+      const cfg = loadMorningYoutubeRoutine();
+      if (!cfg.enabled || !cfg.triggerTime) return;
+      const now = new Date();
+      const hh = String(now.getHours()).padStart(2, "0");
+      const mm = String(now.getMinutes()).padStart(2, "0");
+      const todayKey = `${now.getFullYear()}-${now.getMonth() + 1}-${now.getDate()}`;
+      if (`${hh}:${mm}` === cfg.triggerTime && cfg.lastTriggeredDate !== todayKey) {
+        saveMorningYoutubeRoutine({ ...cfg, lastTriggeredDate: todayKey });
+        triggerMorningYoutubeRoutine(cfg, brain).catch(() => {});
+      }
+    };
+    checkRoutine();
+    const id = window.setInterval(checkRoutine, 30_000);
+    return () => window.clearInterval(id);
+  }, []);
   const [dashboardTheme, setDashboardTheme] = useState<"dark" | "light">(() => {
     return localStorage.getItem("angel_dashboard_theme") === "light" ? "light" : "dark";
   });
@@ -167,12 +238,33 @@ export default function App() {
 
   // Workspace Mode: "chat" vs "task" vs "workshop"
   const [workspaceMode, setWorkspaceMode] = useState<"chat" | "task" | "workshop">("chat");
+  const [workshopSubTab, setWorkshopSubTab] = useState<"viewport" | "tools" | "satellite" | "team">("viewport");
   const [activeWorkshopBuild, setActiveWorkshopBuild] = useState<WorkshopBuildState | null>(null);
 
   // AI Voice Global Mute State
   const [voiceMuted, setVoiceMuted] = useState<boolean>(() => {
     return localStorage.getItem("angel_voice_muted") === "true";
   });
+
+  // Focus & Break Coach (pairs with angel_wellness_break_mins)
+  useEffect(() => {
+    const minsStr = localStorage.getItem("angel_wellness_break_mins") || "45";
+    const mins = parseInt(minsStr, 10);
+    let intervalId: number | undefined;
+    if (!isNaN(mins) && mins > 0 && minsStr !== "off") {
+      intervalId = window.setInterval(() => {
+        if (!voiceMuted) {
+          voiceRef.current?.speak(
+            `Raja, it has been ${mins} minutes. Time for a quick stretch and water break!`
+          );
+        }
+      }, mins * 60 * 1000);
+    }
+
+    return () => {
+      if (intervalId) clearInterval(intervalId);
+    };
+  }, [voiceMuted]);
 
   const handleToggleVoiceMute = () => {
     const next = !voiceMuted;
@@ -206,11 +298,21 @@ export default function App() {
   );
   const [selectedModel, setSelectedModel] = useState<string>(() => {
     const models = getVerifiedDashboardModels();
-    const saved = localStorage.getItem("angel_primary_model");
-    if (saved && models.some((m) => m.id === saved || m.modelId === saved)) {
-      return saved;
+    const savedProvider = localStorage.getItem("angel_active_provider") || "";
+    const savedModel = localStorage.getItem("angel_primary_model") || "";
+    const exactMatch = models.find(
+      (m) =>
+        (savedProvider && m.providerId === savedProvider && m.modelId === savedModel) ||
+        (savedProvider && m.id === savedProvider) ||
+        (savedModel && (m.id === savedModel || m.modelId === savedModel))
+    );
+    if (exactMatch) {
+      return exactMatch.id;
     }
-    return models[0]?.id || "auto";
+    const fallback = models[0]?.id || "auto";
+    localStorage.setItem("angel_active_provider", models[0]?.providerId || "auto");
+    localStorage.setItem("angel_primary_model", models[0]?.modelId || "auto-smart");
+    return fallback;
   });
   const [showModelDropdown, setShowModelDropdown] = useState(false);
 
@@ -219,31 +321,71 @@ export default function App() {
       const nextModels = getVerifiedDashboardModels();
       setVerifiedModels(nextModels);
       setSelectedModel((cur) => {
-        if (nextModels.some((m) => m.id === cur || m.modelId === cur)) return cur;
+        const savedProvider = localStorage.getItem("angel_active_provider") || "";
+        const savedModel = localStorage.getItem("angel_primary_model") || "";
+        const match =
+          nextModels.find((m) => m.id === cur) ||
+          nextModels.find((m) => savedProvider && m.providerId === savedProvider && m.modelId === savedModel) ||
+          nextModels.find((m) => savedProvider && m.id === savedProvider) ||
+          nextModels.find((m) => savedModel && m.modelId === savedModel);
+        if (match) return match.id;
         const fallback = nextModels[0]?.id || "auto";
-        localStorage.setItem("angel_primary_model", fallback);
+        localStorage.setItem("angel_active_provider", nextModels[0]?.providerId || "auto");
+        localStorage.setItem("angel_primary_model", nextModels[0]?.modelId || "auto-smart");
         return fallback;
       });
     };
     const handleModelChange = (e: any) => {
-      if (e.detail?.model) {
-        setSelectedModel(e.detail.model);
+      const nextModels = getVerifiedDashboardModels();
+      setVerifiedModels(nextModels);
+      const prov = e.detail?.provider;
+      const mod = e.detail?.model;
+      const match =
+        nextModels.find((m) => prov && mod && m.providerId === prov && m.modelId === mod) ||
+        nextModels.find((m) => prov && m.id === prov) ||
+        nextModels.find((m) => mod && (m.id === mod || m.modelId === mod));
+      if (match) {
+        setSelectedModel(match.id);
+      } else if (mod) {
+        setSelectedModel(mod);
       }
       syncModels();
     };
     window.addEventListener("angel-model-changed", handleModelChange);
     window.addEventListener("angel-models-updated", syncModels);
     window.addEventListener("storage", syncModels);
+
+    // Live model discovery on startup when Gemini key is present
+    const currentProviders = loadAIProviders();
+    const gemProv = currentProviders.find((p) => p.id === "gemini");
+    const gemKey = gemProv?.apiKey?.trim() || localStorage.getItem("angel_gemini_key")?.trim() || "";
+    if (gemKey && gemProv) {
+      fetchGeminiLiveModels(gemKey)
+        .then((res) => {
+          if (res.models.length > 0) {
+            const updated = currentProviders.map((p) =>
+              p.id === "gemini"
+                ? {
+                    ...p,
+                    availableModels: res.models,
+                    defaultModel: res.models.includes(p.defaultModel) ? p.defaultModel : res.autoSelected,
+                    status: "ready" as const,
+                  }
+                : p
+            );
+            saveAIProviders(updated);
+            syncModels();
+          }
+        })
+        .catch(() => {});
+    }
+
     return () => {
       window.removeEventListener("angel-model-changed", handleModelChange);
       window.removeEventListener("angel-models-updated", syncModels);
       window.removeEventListener("storage", syncModels);
     };
   }, []);
-
-  // Tools Selector
-  const [selectedTool, setSelectedTool] = useState<string>("Tools");
-  const [showToolsDropdown, setShowToolsDropdown] = useState(false);
 
   // Left Plus Menu Popovers
   const [showPlusMenu, setShowPlusMenu] = useState(false);
@@ -275,7 +417,7 @@ export default function App() {
   // Voice & Audio State
   const [speaking, setSpeaking] = useState(false);
   const [listening, setListening] = useState(false);
-  const [audioLevel, setAudioLevel] = useState<number>(0);
+  const [, setAudioLevel] = useState<number>(0);
   const [micErrorMessage, setMicErrorMessage] = useState<string | null>(null);
 
   // Live Threat Notification
@@ -293,12 +435,6 @@ export default function App() {
     minute: "2-digit",
     second: "2-digit",
     hour12: true,
-  });
-
-  const formattedDate = now.toLocaleDateString("en-IN", {
-    weekday: "short",
-    day: "2-digit",
-    month: "short",
   });
 
   // Auto-scroll on new message
@@ -345,22 +481,39 @@ export default function App() {
     };
   }, []);
 
-  // Click-to-Toggle Microphone: First click starts, Second click stops
+  // Main Prompt Box Live Tamil Voice Discussion ("Stop Discussion" -> Text Flow)
+  const {
+    hudState: mainVoiceState,
+    isListening: mainVoiceListening,
+    liveTranscript: mainVoiceTranscript,
+    waveformLevel: mainWaveformLevel,
+    toggleTamilListening: toggleMainVoiceDiscussion,
+    stopDiscussionAndFinalize,
+    interruptAndBargeIn,
+  } = useAngelVoice({
+    onTranscriptFinalized: (finalText) => {
+      if (finalText) {
+        setInput((prev) => (prev ? `${prev} ${finalText}`.trim() : finalText));
+      }
+    },
+  });
+
+  // Click-to-Toggle Microphone directly inside Main Prompt Box
   const handleToggleMicrophone = async () => {
     setMicErrorMessage(null);
+    interruptAndBargeIn();
+    if (speaking) {
+      voiceRef.current?.stopSpeaking();
+      setSpeaking(false);
+    }
 
-    if (listening || voiceRef.current?.isRecording()) {
-      // Second click: stop recording immediately and transcribe
-      voiceRef.current?.stopRecording();
-      setListening(false);
-    } else {
-      // First click: start recording with VAD
-      try {
-        await voiceRef.current?.listenWithVAD(true);
-      } catch {
-        setListening(false);
-        setMicErrorMessage("Unable to access the microphone. Please check settings.");
+    if (mainVoiceListening) {
+      const finalized = stopDiscussionAndFinalize();
+      if (finalized) {
+        setInput((prev) => (prev ? `${prev} ${finalized}`.trim() : finalized));
       }
+    } else {
+      toggleMainVoiceDiscussion();
     }
   };
 
@@ -371,7 +524,7 @@ export default function App() {
 
     setInput("");
     setShowPlusMenu(false);
-    setShowToolsDropdown(false);
+    
     setShowModelDropdown(false);
     setMicErrorMessage(null);
 
@@ -774,6 +927,106 @@ export default function App() {
         }
       }
 
+      // 0.35 Deterministic Local System Time & Date Handler (zero hallucination)
+      const timeDateCheck = tryHandleLocalTimeOrDate(prompt);
+      if (timeDateCheck.handled) {
+        const tdMsgs = [
+          ...updatedUserMsgs,
+          { id: assistantMsgId, role: "assistant" as const, text: timeDateCheck.reply, actionExecuted: "Local System Clock", timestamp: formattedTime },
+        ];
+        setMessages(tdMsgs);
+        if (activeSessionId) {
+          setSessions((prev) => {
+            const sUpdated = prev.map((s) => (s.id === activeSessionId ? { ...s, messages: tdMsgs } : s));
+            try { localStorage.setItem("angel_chat_sessions", JSON.stringify(sUpdated)); } catch {}
+            return sUpdated;
+          });
+        }
+        if (!voiceMuted) voiceRef.current?.speak(timeDateCheck.reply, () => setSpeaking(true), () => setSpeaking(false));
+        return;
+      }
+
+      // 0.4 Focused Satellite Map Trigger (On-Demand Clean View)
+      if (/^(satellite\s*map|சாட்டிலைட்\s*மேப்)$/i.test(prompt.trim()) || /\b(open atlas|live atlas|live map|satellite map|satellite view|camera feed)\b|லைவ் மேப்|சாட்டிலைட்\s*மேப்|சாட்டிலைட் காட்டு/i.test(prompt)) {
+        setShowAtlasModule(true);
+        const atlasReply = "கொடுவாய், தமிழ்நாடு (அல்லது நீங்கள் தேர்வு செய்யும் இடம்) சார்ந்த Satellite Map & வானிலைப் பார்வையைத் திறந்துள்ளேன்.";
+        setMessages([
+          ...updatedUserMsgs,
+          { id: assistantMsgId, role: "assistant" as const, text: atlasReply, actionExecuted: "Satellite Map Opened", timestamp: formattedTime },
+        ]);
+        if (!voiceMuted) voiceRef.current?.speak(atlasReply, () => setSpeaking(true), () => setSpeaking(false));
+        return;
+      }
+
+      // 0.42 Direct "Team" / "டீம்" Quick Workspace Open
+      if (/^(team|டீம்|குழு)$/i.test(prompt.trim())) {
+        setShowTeamBoard(true);
+        const teamOpenReply = "Coordinator + Builders + Checkers குழுப் பணிமனையைத் திறந்துள்ளேன். உங்கள் இலக்கை அங்கே உள்ளிடலாம்.";
+        setMessages([
+          ...updatedUserMsgs,
+          { id: assistantMsgId, role: "assistant" as const, text: teamOpenReply, actionExecuted: "Team Workspace Opened", timestamp: formattedTime },
+        ]);
+        if (!voiceMuted) voiceRef.current?.speak(teamOpenReply, () => setSpeaking(true), () => setSpeaking(false));
+        return;
+      }
+
+      // 0.44 Investigate / Research Flow (Second Brain + Workspace Constraints in Tamil)
+      if (/\b(investigate|research)\b|ஆய்வு செய்|விசாரி|ஆராய்/i.test(prompt) && !shouldActivateTeamOrchestrator(prompt)) {
+        const resTa = await runInvestigationResearch(prompt, brain);
+        const invMsgs = [
+          ...updatedUserMsgs,
+          { id: assistantMsgId, role: "assistant" as const, text: resTa, actionExecuted: "Tamil Research & Investigation", timestamp: formattedTime },
+        ];
+        setMessages(invMsgs);
+        if (!voiceMuted) voiceRef.current?.speak(resTa, () => setSpeaking(true), () => setSpeaking(false));
+        return;
+      }
+
+      // 0.45 Project Manager-led Team Workflow & Morphism Design Studio
+      if (shouldUsePmTeamWorkflow(prompt)) {
+        setShowTeamBoard(true);
+        const pmPromptConfirmTa =
+          "Project Manager டீம் பணியிடம் (PM → Research & Security → UI/UX Design Approval → Tech Team → QA → .exe/.apk Packaging) திறக்கப்பட்டது. அங்கு உங்கள் Design Style-ஐத் தேர்ந்தெடுத்து Approval வழங்கலாம்.";
+        setMessages([
+          ...updatedUserMsgs,
+          {
+            id: assistantMsgId,
+            role: "assistant" as const,
+            text: pmPromptConfirmTa,
+            actionExecuted: "Project Manager Team Workspace",
+            timestamp: formattedTime,
+          },
+        ]);
+        if (!voiceMuted) {
+          voiceRef.current?.speak(pmPromptConfirmTa, () => setSpeaking(true), () => setSpeaking(false));
+        }
+        return;
+      }
+
+      if (shouldActivateTeamOrchestrator(prompt)) {
+        setShowTeamBoard(true);
+        const teamRes = await runTeamOrchestrator(prompt, brain, (st) => {
+          setMessages((prev) =>
+            prev.map((m) => (m.id === assistantMsgId ? { ...m, agentStep: `Team: ${st.phase}` } : m))
+          );
+        });
+        const teamMsgs = [
+          ...updatedUserMsgs,
+          {
+            id: assistantMsgId,
+            role: "assistant" as const,
+            text: teamRes.finalSummaryTa,
+            actionExecuted: `Coordinator + ${teamRes.builders.length} Builders + Checker (${teamRes.checker?.verdict || "PASS"})`,
+            timestamp: formattedTime,
+          },
+        ];
+        setMessages(teamMsgs);
+        if (!voiceMuted && teamRes.coordinatorPlanTa) {
+          voiceRef.current?.speak(teamRes.coordinatorPlanTa, () => setSpeaking(true), () => setSpeaking(false));
+        }
+        return;
+      }
+
       // 0.5 True Action & Automation Engine (Weather/Reminders Card, Code/Mini-App Builder, App Co-Pilot)
       const actionResult = await executeActionIntent(prompt);
       if (actionResult.handled) {
@@ -1004,7 +1257,7 @@ NEVER produce any Python (.py) code or dependencies.`;
           screenBase64: screenB64,
           onStepUpdate: (u) => {
             setMessages((prev) =>
-              prev.map((m) => (m.id === assistantMsgId ? { ...m, agentStep: u.detail } : m))
+              prev.map((m) => (m.id === assistantMsgId ? { ...m, agentStep: u.detail, agentLogs: u.logs } : m))
             );
           },
           onUiAction: (args: UiActionArgs) => {
@@ -1046,6 +1299,7 @@ NEVER produce any Python (.py) code or dependencies.`;
                 ? `Autonomous Agent (${agentRes.stepsUsed.join(" -> ")})`
                 : undefined,
             agentStep: agentRes.stepsUsed.length > 0 ? `Done (${agentRes.stepsUsed.join(" -> ")})` : "Done",
+            agentLogs: agentRes.logs,
             timestamp: formattedTime,
           },
         ];
@@ -1176,16 +1430,32 @@ NEVER produce any Python (.py) code or dependencies.`;
     setMicErrorMessage(null);
   };
 
-  // Screen Vision AI
+  // Screen Vision AI (Rust capture with browser canvas fallback)
   const handleScreenVision = async () => {
     try {
-      setIsProcessing(true);
-      const b64 = await invoke<string>("capture_screen_base64");
+      let b64 = "";
+      try {
+        b64 = await invoke<string>("capture_screen_base64");
+      } catch {
+        // Browser fallback via getDisplayMedia frame capture
+        const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+        const video = document.createElement("video");
+        video.srcObject = stream;
+        await video.play();
+        const canvas = document.createElement("canvas");
+        canvas.width = Math.min(1280, video.videoWidth || 1280);
+        canvas.height = Math.round(canvas.width * ((video.videoHeight || 720) / (video.videoWidth || 1280)));
+        const ctx = canvas.getContext("2d");
+        ctx?.drawImage(video, 0, 0, canvas.width, canvas.height);
+        stream.getTracks().forEach((t) => t.stop());
+        b64 = canvas.toDataURL("image/jpeg", 0.85);
+      }
+      const cleanB64 = b64.replace(/^data:image\/[a-zA-Z+]+;base64,/, "").trim();
+      if (!cleanB64) throw new Error("Empty screen capture");
       const prompt = "Look at my screen right now. Explain what is visible and summarize any open dialogs or errors.";
-      handleSendMessage(prompt, b64);
+      await handleSendMessage(prompt, cleanB64);
     } catch (err: any) {
-      setIsProcessing(false);
-      setMicErrorMessage(`Screen Vision error: ${err}`);
+      setMicErrorMessage(`Screen Vision error: ${err?.message || err}`);
     }
   };
 
@@ -1244,7 +1514,7 @@ NEVER produce any Python (.py) code or dependencies.`;
       className={`h-screen w-screen flex select-none overflow-hidden font-sans relative transition-colors duration-300 ${
         dashboardTheme === "light"
           ? "bg-slate-100 text-slate-900"
-          : "bg-slate-950 text-white"
+          : "bg-[#030508] text-white"
       }`}
     >
       {/* 1. AMBIENT 3D SATELLITE EARTH BACKGROUND LAYER (Paused in Local Eco Mode) */}
@@ -1289,13 +1559,9 @@ NEVER produce any Python (.py) code or dependencies.`;
           }}
           className="h-14 px-4 bg-slate-950/40 border-b border-white/10 backdrop-blur-xl flex items-center justify-between shrink-0 select-none cursor-default"
         >
-          {/* Left side: clean live clock telemetry */}
+          {/* Top-Left Transparent Clock & Weather Widget (Koduvai, IST) */}
           <div className="flex items-center gap-2">
-            <span className="flex items-center gap-1.5 px-3 py-1 rounded-full bg-white/5 border border-white/10 text-xs font-mono text-cyan-200">
-              <Clock size={12} className="text-cyan-400" />
-              <span>{ui.labels.online}</span>
-              <span className="text-slate-400 text-[10px]">• {formattedTime} • {formattedDate} (IST)</span>
-            </span>
+            <AngelTopLeftWeatherClock location="Koduvai, Tamil Nadu" />
           </div>
 
           {/* Right actions (Clean & Uncluttered Core Session/Window Controls) */}
@@ -1413,13 +1679,201 @@ NEVER produce any Python (.py) code or dependencies.`;
         {/* CENTER WORKSPACE BODY */}
         <main className={`flex-1 overflow-hidden flex flex-col ${workspaceMode === "workshop" ? "p-3 sm:p-5" : "overflow-y-auto px-4 py-6 justify-between"}`}>
           {workspaceMode === "workshop" ? (
-            <div className="w-full h-full flex flex-col min-h-0 animate-in fade-in zoom-in-95 duration-200">
-              <WorkshopStagePanel
-                onClose={() => setWorkspaceMode("chat")}
-                onVoiceSpeak={(t) => voiceRef.current?.speak(t, () => setSpeaking(true), () => setSpeaking(false))}
-                activeBuild={activeWorkshopBuild}
-                onTriggerPrompt={(p, img) => handleSendMessage(p, img)}
-              />
+            <div className="w-full h-full flex flex-col min-h-0 gap-3 animate-in fade-in zoom-in-95 duration-200">
+              {/* Unified 3D Workshop Sub-Tabs: 3D Viewport | Tools | Satellite Map | Team */}
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-2xl bg-white/[0.04] border border-white/15 backdrop-blur-2xl shrink-0">
+                <div className="flex flex-wrap items-center gap-1.5">
+                  <button
+                    type="button"
+                    onClick={() => setWorkshopSubTab("viewport")}
+                    className={`px-3 py-1 rounded-xl text-xs font-bold flex items-center gap-1.5 transition ${
+                      workshopSubTab === "viewport"
+                        ? "bg-cyan-500/20 border border-cyan-400/50 text-cyan-200"
+                        : "bg-white/5 border border-white/10 text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    <Boxes size={13} />
+                    <span>3D Viewport</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setWorkshopSubTab("tools")}
+                    className={`px-3 py-1 rounded-xl text-xs font-bold flex items-center gap-1.5 transition ${
+                      workshopSubTab === "tools"
+                        ? "bg-emerald-500/20 border border-emerald-400/50 text-emerald-200"
+                        : "bg-white/5 border border-white/10 text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    <Wrench size={13} />
+                    <span>Tools</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWorkshopSubTab("satellite");
+                      setShowAtlasModule(true);
+                    }}
+                    className={`px-3 py-1 rounded-xl text-xs font-bold flex items-center gap-1.5 transition ${
+                      workshopSubTab === "satellite"
+                        ? "bg-cyan-500/20 border border-cyan-400/50 text-cyan-200"
+                        : "bg-white/5 border border-white/10 text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    <Satellite size={13} />
+                    <span>Satellite Map</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setWorkshopSubTab("team");
+                      setShowTeamBoard(true);
+                    }}
+                    className={`px-3 py-1 rounded-xl text-xs font-bold flex items-center gap-1.5 transition ${
+                      workshopSubTab === "team"
+                        ? "bg-purple-500/20 border border-purple-400/50 text-purple-200"
+                        : "bg-white/5 border border-white/10 text-slate-300 hover:text-white"
+                    }`}
+                  >
+                    <Users size={13} />
+                    <span>Team</span>
+                  </button>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => setWorkspaceMode("chat")}
+                  className="px-3 py-1 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-slate-300"
+                >
+                  Back to Chat
+                </button>
+              </div>
+
+              {workshopSubTab === "tools" ? (
+                <div className="flex-1 rounded-3xl bg-white/[0.04] border border-white/15 backdrop-blur-2xl p-5 grid grid-cols-1 md:grid-cols-2 gap-4 content-start overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  <button
+                    type="button"
+                    onClick={() => setShowToolsSuite(true)}
+                    className="p-4 rounded-2xl bg-white/[0.04] hover:bg-emerald-500/10 border border-white/15 hover:border-emerald-400/40 text-left space-y-1.5 transition"
+                  >
+                    <div className="text-sm font-extrabold text-emerald-300 flex items-center gap-2">
+                      <Wrench size={16} /> <span>Tools Suite (Replica, 42 Tools, Checker, VAPT)</span>
+                    </div>
+                    <div className="text-xs text-slate-300">
+                      Open the 5-tab Clean-Room Replica, 42 Tools Catalog, Code Review / Checker, Security / VAPT, and OpenAlternative suite.
+                    </div>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setShowResourcesHub(true)}
+                    className="p-4 rounded-2xl bg-white/[0.04] hover:bg-amber-500/10 border border-white/15 hover:border-amber-400/40 text-left space-y-1.5 transition"
+                  >
+                    <div className="text-sm font-extrabold text-amber-300 flex items-center gap-2">
+                      <BookOpen size={16} /> <span>Curated Tools &amp; Resources Hub</span>
+                    </div>
+                    <div className="text-xs text-slate-300">
+                      Browse Coding, AI Agents &amp; APIs, Video/Creative, and Open-Source Alternatives with _research/ Second Brain saving.
+                    </div>
+                  </button>
+
+                  {/* Windows Quick Shelf & Gated Mod Patterns */}
+                  <div className="md:col-span-2 p-4 rounded-2xl bg-white/[0.04] border border-white/15 space-y-3">
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <div className="text-xs font-extrabold text-cyan-300">
+                        Windows Quick Shelf &amp; Safe Mod Patterns (Action Approval Gated)
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {WINDOWS_QUICK_SHORTCUTS.map((sc) => (
+                          <button
+                            key={sc.id}
+                            type="button"
+                            onClick={() => {
+                              if (sc.actionId === "search") setShowSearchModal(true);
+                              if (sc.actionId === "team") setShowTeamBoard(true);
+                              if (sc.actionId === "satellite") setShowAtlasModule(true);
+                              if (sc.actionId === "workshop") setWorkshopSubTab("viewport");
+                            }}
+                            title={sc.descriptionTa}
+                            className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-cyan-500/15 border border-white/10 text-[10.5px] text-slate-200 flex items-center gap-1.5"
+                          >
+                            <span>{sc.label}</span>
+                            <span className="px-1 py-0.2 rounded bg-black/50 font-mono text-[9.5px] text-cyan-300">
+                              {sc.shortcut}
+                            </span>
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 md:grid-cols-3 gap-2.5">
+                      {WINDOWS_MOD_PATTERNS.map((pat) => (
+                        <div key={pat.id} className="p-3 rounded-xl bg-black/40 border border-white/10 space-y-1.5 text-xs">
+                          <div className="font-bold text-white">{pat.title}</div>
+                          <div className="text-[10px] font-mono text-cyan-300">{pat.category}</div>
+                          <div className="text-[11px] text-slate-300">{pat.summaryTa}</div>
+                          <button
+                            type="button"
+                            onClick={() => setPendingWinMod(pat)}
+                            className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-emerald-500/20 border border-white/15 text-[10.5px] font-bold text-emerald-300"
+                          >
+                            Run Gated Check
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+
+                    {pendingWinMod && (
+                      <div className="p-3 rounded-xl bg-amber-950/50 border border-amber-400/50 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="text-amber-200">
+                          Action Approval Gate: Run <code>{pendingWinMod.command}</code>?
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const pat = pendingWinMod;
+                              setPendingWinMod(null);
+                              try {
+                                const res = await executeGatedWindowsHelper(pat, true);
+                                setWinModOutput(
+                                  res.ok
+                                    ? `${pat.title}: ${(res.stdout || "OK").trim()}`
+                                    : `${pat.title} Error: ${res.stderr}`
+                                );
+                              } catch (err: any) {
+                                setWinModOutput(String(err?.message || err));
+                              }
+                            }}
+                            className="px-3 py-1 rounded-lg bg-emerald-500 text-slate-950 font-bold"
+                          >
+                            Allow Once
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPendingWinMod(null)}
+                            className="px-3 py-1 rounded-lg bg-white/10 text-slate-200"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {winModOutput && (
+                      <div className="p-2.5 rounded-xl bg-black/50 border border-emerald-400/30 font-mono text-[11px] text-emerald-200 whitespace-pre-wrap">
+                        {winModOutput}
+                      </div>
+                    )}
+                  </div>
+                </div>
+              ) : (
+                <div className="flex-1 min-h-0">
+                  <WorkshopStagePanel
+                    onClose={() => setWorkspaceMode("chat")}
+                    onVoiceSpeak={(t) => voiceRef.current?.speak(t, () => setSpeaking(true), () => setSpeaking(false))}
+                    activeBuild={activeWorkshopBuild}
+                    onTriggerPrompt={(p, img) => handleSendMessage(p, img)}
+                  />
+                </div>
+              )}
             </div>
           ) : (
             <>
@@ -1441,10 +1895,10 @@ NEVER produce any Python (.py) code or dependencies.`;
                       } space-y-1`}
                     >
                       <div
-                        className={`p-4 rounded-3xl text-xs sm:text-sm leading-relaxed max-w-[85%] select-text backdrop-blur-xl ${
+                        className={`p-4 rounded-3xl text-xs sm:text-sm leading-relaxed max-w-[85%] select-text backdrop-blur-2xl ${
                           msg.role === "user"
-                            ? "bg-cyan-600/30 border border-cyan-400/40 text-cyan-50 shadow-md"
-                            : "bg-slate-900/70 border border-white/15 text-slate-100 shadow-lg"
+                            ? "bg-cyan-500/15 border border-cyan-400/30 text-cyan-50 shadow-md"
+                            : "bg-white/[0.04] border border-white/15 text-slate-100 shadow-lg"
                         }`}
                       >
                         {msg.role === "assistant" && (
@@ -1464,6 +1918,27 @@ NEVER produce any Python (.py) code or dependencies.`;
                         )}
 
                         <p className="whitespace-pre-wrap">{msg.text || (isProcessing ? "Thinking..." : "")}</p>
+
+                        {msg.role === "assistant" && msg.agentLogs && msg.agentLogs.length > 0 && (
+                          <div className="mt-2.5 space-y-1 rounded-xl bg-black/35 border border-white/10 p-2.5 text-[11px] font-mono">
+                            {msg.agentLogs.map((l) => (
+                              <div key={`${l.step}-${l.tool}`} className="flex items-start gap-2">
+                                <span
+                                  className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase shrink-0 ${
+                                    l.status === "error"
+                                      ? "bg-rose-500/20 text-rose-300"
+                                      : l.status === "running"
+                                      ? "bg-amber-500/20 text-amber-300"
+                                      : "bg-emerald-500/20 text-emerald-300"
+                                  }`}
+                                >
+                                  {l.tool}
+                                </span>
+                                <span className="text-slate-300 break-all">{l.summary}</span>
+                              </div>
+                            ))}
+                          </div>
+                        )}
 
                         {msg.role === "assistant" && msg.actionPayload && (
                           <ActionResultCard payload={msg.actionPayload} />
@@ -1504,17 +1979,45 @@ NEVER produce any Python (.py) code or dependencies.`;
             </>
           )}
 
-          {/* 4. STREAMLINED TRANSLUCENT PROMPT COMPOSER */}
-          <div className="w-full max-w-3xl mx-auto mt-auto pt-2 space-y-2.5">
-            {/* CLOSED PROMPT BOX */}
-            <div className="rounded-3xl bg-slate-900/60 border border-white/15 backdrop-blur-2xl shadow-[0_0_40px_rgba(0,240,255,0.12)] p-2.5 flex items-center gap-2 relative">
+          {/* 4. RAISED TRANSLUCENT ACRYLIC PROMPT COMPOSER */}
+          <div className="w-full max-w-3xl mx-auto mt-auto pt-2 mb-10 pb-8 space-y-2.5">
+            {/* CLEAN MINIMAL PROMPT BOX */}
+            <div className="rounded-3xl bg-white/[0.04] border border-white/15 backdrop-blur-2xl shadow-[0_8px_40px_rgba(0,0,0,0.65)] px-4 py-3 flex flex-col gap-2 relative">
+              {/* Top / Main Area: Clean auto-expanding text input (live Tamil voice streams directly here) */}
+              <textarea
+                rows={1}
+                placeholder={
+                  mainVoiceListening
+                    ? "தமிழில் பேசுங்கள்... (Listening ta-IN)"
+                    : mainVoiceState === "Converting to Text"
+                    ? "Converting to Text..."
+                    : "Ask Angel AI"
+                }
+                value={mainVoiceListening ? mainVoiceTranscript || input : input}
+                onChange={(e) => {
+                  setInput(e.target.value);
+                  e.target.style.height = "auto";
+                  e.target.style.height = `${Math.min(144, e.target.scrollHeight)}px`;
+                }}
+                onKeyDown={(e) => {
+                  if (e.key === "Enter" && !e.shiftKey) {
+                    e.preventDefault();
+                    handleSendMessage();
+                  }
+                }}
+                className="w-full resize-none bg-transparent border-0 text-xs sm:text-sm text-white placeholder-slate-400 focus:outline-none max-h-36 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden leading-relaxed"
+              />
+
+              {/* Bottom Action Row */}
+              <div className="flex items-center justify-between gap-2 pt-0.5">
+                <div className="flex items-center gap-1.5">
                 {/* Plus Menu Button */}
                 <div className="relative">
                   <button
                     onClick={() => {
                       setShowPlusMenu(!showPlusMenu);
                       setShowMoreUploads(false);
-                      setShowToolsDropdown(false);
+                      
                       setShowModelDropdown(false);
                     }}
                     title="Add attachments or media"
@@ -1615,20 +2118,16 @@ NEVER produce any Python (.py) code or dependencies.`;
                   }}
                 />
 
-                {/* Main Input Field */}
-                <input
-                  type="text"
-                  placeholder="Ask Angel AI"
-                  value={input}
-                  onChange={(e) => setInput(e.target.value)}
-                  onKeyDown={(e) => {
-                    if (e.key === "Enter" && !e.shiftKey) {
-                      e.preventDefault();
-                      handleSendMessage();
-                    }
-                  }}
-                  className="flex-1 bg-transparent border-0 px-2 text-xs sm:text-sm text-white placeholder-slate-400 focus:outline-none"
-                />
+                  <button
+                    onClick={handleScreenVision}
+                    title="Analyze current screen in RAM"
+                    className="p-2 rounded-full hover:bg-white/10 text-slate-400 hover:text-cyan-300 transition"
+                  >
+                    <Eye size={16} />
+                  </button>
+                </div>
+
+                <div className="flex items-center gap-2">
 
                 {/* Model Version Selector */}
                 <div className="relative hidden md:block">
@@ -1636,23 +2135,32 @@ NEVER produce any Python (.py) code or dependencies.`;
                     onClick={() => {
                       setShowModelDropdown(!showModelDropdown);
                       setShowPlusMenu(false);
-                      setShowToolsDropdown(false);
+                      
                     }}
                     className="px-2.5 py-1.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-mono text-slate-300 flex items-center gap-1.5 transition"
                   >
                     {(() => {
                       const activeItem = verifiedModels.find((m) => m.id === selectedModel || m.modelId === selectedModel);
-                      const modeTag = activeItem?.category === "offline" ? "OFFLINE" : activeItem?.category === "online" ? "ONLINE" : "AUTO";
-                      const modeColor =
-                        activeItem?.category === "offline"
-                          ? "text-emerald-300"
-                          : activeItem?.category === "online"
-                          ? "text-cyan-300"
-                          : "text-amber-300";
+                      const isAuto =
+                        !activeItem ||
+                        activeItem.category === "router" ||
+                        selectedModel === "auto" ||
+                        selectedModel === "auto-smart" ||
+                        selectedModel === "Auto";
+                      if (isAuto) {
+                        return (
+                          <>
+                            <Sparkles size={11} className="text-amber-300" />
+                            <span>Auto</span>
+                          </>
+                        );
+                      }
+                      const modeTag = activeItem.category === "offline" ? "OFFLINE" : "ONLINE";
+                      const modeColor = activeItem.category === "offline" ? "text-emerald-300" : "text-cyan-300";
                       return (
                         <>
                           <span className={`text-[9px] font-bold ${modeColor}`}>{modeTag}</span>
-                          <span className="truncate max-w-[110px]">{activeItem ? activeItem.label.split(" (")[0] : selectedModel}</span>
+                          <span className="truncate max-w-[110px]">{activeItem.label.split(" (")[0]}</span>
                         </>
                       );
                     })()}
@@ -1666,11 +2174,11 @@ NEVER produce any Python (.py) code or dependencies.`;
                           key={m.id}
                           onClick={() => {
                             setSelectedModel(m.id);
-                            localStorage.setItem("angel_active_provider", m.id);
+                            localStorage.setItem("angel_active_provider", m.providerId || m.id);
                             localStorage.setItem("angel_primary_model", m.modelId || m.id);
                             window.dispatchEvent(
                               new CustomEvent("angel-model-changed", {
-                                detail: { model: m.modelId || m.id, provider: m.id },
+                                detail: { model: m.modelId || m.id, provider: m.providerId || m.id },
                               })
                             );
                             setShowModelDropdown(false);
@@ -1702,38 +2210,42 @@ NEVER produce any Python (.py) code or dependencies.`;
                   )}
                 </div>
 
-                {/* Screen Vision Quick Button */}
-                <button
-                  onClick={handleScreenVision}
-                  title="Analyze current screen in RAM"
-                  className="p-2 rounded-full hover:bg-white/10 text-slate-400 hover:text-cyan-300 transition"
-                >
-                  <Eye size={17} />
-                </button>
-
-                {/* Click-to-Toggle Microphone Button */}
+                {/* Click-to-Toggle Microphone -> Stop Icon Button */}
                 <button
                   onClick={handleToggleMicrophone}
-                  style={listening ? { transform: `scale(${1 + Math.min(0.25, audioLevel / 400)})` } : undefined}
-                  title={listening ? "Click to stop recording & send" : "Click to start recording voice command"}
-                  className={`p-2.5 rounded-full border transition flex items-center justify-center shrink-0 ${
-                    listening
-                      ? "bg-rose-500/80 border-rose-300 text-white animate-pulse shadow-[0_0_15px_rgba(244,63,94,0.6)]"
+                  style={mainVoiceListening || listening ? { transform: `scale(${1 + Math.min(0.18, mainWaveformLevel * 0.18)})` } : undefined}
+                  title={mainVoiceListening ? "Stop Discussion & Convert to Text" : "Start Tamil Voice Discussion"}
+                  className={`p-2 rounded-full border transition flex items-center justify-center shrink-0 ${
+                    mainVoiceListening || listening
+                      ? "bg-rose-500/85 border-rose-300 text-white shadow-[0_0_15px_rgba(244,63,94,0.6)]"
                       : "bg-white/10 border-white/10 hover:bg-white/20 text-slate-200"
                   }`}
                 >
-                  <Mic size={16} />
+                  {mainVoiceListening || listening ? <Square size={14} fill="currentColor" /> : <Mic size={16} />}
                 </button>
+
+                {/* Send Prompt Button */}
+                <button
+                  type="button"
+                  onClick={() => handleSendMessage()}
+                  disabled={!input.trim() || isProcessing}
+                  title="Send message"
+                  className="p-2 rounded-full bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 font-bold transition flex items-center justify-center shrink-0"
+                >
+                  <Send size={15} />
+                </button>
+                </div>
+              </div>
               </div>
 
-              {/* EXTERNAL CHAT, TASK, 3D WORKSHOP & TOOLS DYNAMIC MODE PILLS */}
+              {/* CLEAN 2-PILL BOTTOM BAR: CHAT & TASK */}
               <div className="flex items-center justify-center gap-2 pt-0.5">
                 <button
                   onClick={() => setWorkspaceMode("chat")}
-                  className={`px-3.5 py-1 rounded-full text-xs font-bold transition flex items-center gap-1.5 ${
+                  className={`px-4 py-1 rounded-full text-xs font-bold transition flex items-center gap-1.5 ${
                     workspaceMode === "chat"
                       ? "bg-cyan-500/20 border border-cyan-400/50 text-cyan-200 shadow-sm"
-                      : "bg-white/5 border border-white/10 text-slate-400 hover:text-white"
+                      : "bg-white/[0.04] border border-white/10 text-slate-400 hover:text-white"
                   }`}
                 >
                   <MessageSquare size={13} />
@@ -1741,10 +2253,10 @@ NEVER produce any Python (.py) code or dependencies.`;
                 </button>
                 <button
                   onClick={() => setWorkspaceMode("task")}
-                  className={`px-3.5 py-1 rounded-full text-xs font-bold transition flex items-center gap-1.5 ${
+                  className={`px-4 py-1 rounded-full text-xs font-bold transition flex items-center gap-1.5 ${
                     workspaceMode === "task"
                       ? "bg-emerald-500/20 border border-emerald-400/50 text-emerald-200 shadow-sm"
-                      : "bg-white/5 border border-white/10 text-slate-400 hover:text-white"
+                      : "bg-white/[0.04] border border-white/10 text-slate-400 hover:text-white"
                   }`}
                 >
                   <Cpu size={13} />
@@ -1753,67 +2265,6 @@ NEVER produce any Python (.py) code or dependencies.`;
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
                   )}
                 </button>
-                <button
-                  onClick={() => setWorkspaceMode("workshop")}
-                  className={`px-3.5 py-1 rounded-full text-xs font-bold transition flex items-center gap-1.5 ${
-                    workspaceMode === "workshop"
-                      ? "bg-cyan-500/25 border border-cyan-400/60 text-cyan-200 shadow-[0_0_15px_rgba(6,182,212,0.35)]"
-                      : "bg-white/5 border border-white/10 text-slate-400 hover:text-white"
-                  }`}
-                >
-                  <Boxes size={13} className="text-cyan-400" />
-                  <span>3D Workshop</span>
-                  {workspaceMode === "workshop" && (
-                    <span className="w-1.5 h-1.5 rounded-full bg-cyan-400 animate-ping" />
-                  )}
-                </button>
-
-                {/* Tools Pill beside Chat / Task / 3D Workshop */}
-                <div className="relative">
-                  <button
-                    onClick={() => {
-                      setShowToolsDropdown(!showToolsDropdown);
-                      setShowPlusMenu(false);
-                      setShowModelDropdown(false);
-                    }}
-                    className={`px-3.5 py-1 rounded-full text-xs font-bold transition flex items-center gap-1.5 ${
-                      showToolsDropdown
-                        ? "bg-amber-500/20 border border-amber-400/50 text-amber-200 shadow-sm"
-                        : "bg-white/5 border border-white/10 text-slate-300 hover:text-white"
-                    }`}
-                  >
-                    <Sparkles size={12} className="text-amber-400" />
-                    <span>{selectedTool}</span>
-                    <ChevronDown size={11} className="text-slate-400" />
-                  </button>
-
-                  {showToolsDropdown && (
-                    <div className="absolute bottom-9 left-1/2 -translate-x-1/2 w-48 rounded-2xl bg-slate-950/95 border border-white/15 backdrop-blur-2xl shadow-2xl p-1.5 flex flex-col gap-0.5 z-50 text-xs">
-                      {[
-                        { label: "Deep search", icon: Search },
-                        { label: "Guided learning", icon: GraduationCap },
-                        { label: "Personal intelligent", icon: Sparkles },
-                      ].map((tool, idx) => {
-                        const ToolIcon = tool.icon;
-                        return (
-                          <button
-                            key={idx}
-                            onClick={() => {
-                              setSelectedTool(tool.label);
-                              setShowToolsDropdown(false);
-                            }}
-                            className={`w-full text-left px-2.5 py-2 rounded-xl hover:bg-white/10 flex items-center gap-2 ${
-                              selectedTool === tool.label ? "text-cyan-300 font-bold bg-white/10" : "text-slate-300"
-                            }`}
-                          >
-                            <ToolIcon size={14} />
-                            <span>{tool.label}</span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  )}
-                </div>
               </div>
 
               <div className="text-center text-[10.5px] text-slate-400/80 pt-0.5 select-none">
@@ -1822,6 +2273,41 @@ NEVER produce any Python (.py) code or dependencies.`;
             </div>
         </main>
       </div>
+
+      {/* Focused Satellite Map, Camera & Current Location Weather View (On-Demand) */}
+      {showAtlasModule && (
+        <AngelLiveAtlasModule
+          onClose={() => setShowAtlasModule(false)}
+          onInspectSnapshot={(b64, loc) => {
+            setShowAtlasModule(false);
+            handleSendMessage(`இந்த கேமரா புகைப்படத்தை (${loc}) ஆய்வு செய்து தமிழில் விளக்கவும்.`, b64);
+          }}
+        />
+      )}
+
+      {/* Project Manager-led Team Workflow & Morphism UI/UX Design Studio */}
+      {showTeamBoard && (
+        <AngelTeamWorkspace
+          onClose={() => setShowTeamBoard(false)}
+          brain={brain}
+        />
+      )}
+
+      {/* Clean-Room Replica, 42 Tools Catalog, Checker, VAPT & OpenAlternative Suite */}
+      {showToolsSuite && (
+        <AngelToolsSuite
+          onClose={() => setShowToolsSuite(false)}
+          brain={brain}
+        />
+      )}
+
+      {/* Curated Tools & Resources Hub */}
+      {showResourcesHub && (
+        <AngelToolsHub
+          onClose={() => setShowResourcesHub(false)}
+          brain={brain}
+        />
+      )}
 
       {/* Master Control Center Glass Modal Overlay */}
       {closeBackupPrompt && (

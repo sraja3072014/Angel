@@ -86,11 +86,25 @@ import {
   restoreFromGitHubGist,
   testDiscordBridge,
 } from "../services/cloudBrain";
+import { ModelRoutingAuditPanel } from "./ModelRoutingAuditPanel";
+import {
+  loadMorningYoutubeRoutine,
+  MorningYoutubeRoutineConfig,
+  saveMorningYoutubeRoutine,
+  triggerMorningYoutubeRoutine,
+} from "../services/angelYoutubeRoutine";
 import {
   AngelVoiceConfig,
+  angelVoice,
   loadAngelVoiceConfig,
   saveAngelVoiceConfig,
 } from "../services/voiceEngine";
+import {
+  GoogleLiveStatus,
+  isGoogleLiveModeEnabled,
+  setGoogleLiveModeEnabled,
+  resolveExistingGeminiApiKey,
+} from "../services/angelTamilLive";
 
 interface MenuControlCenterProps {
   initialTab?: string;
@@ -322,7 +336,9 @@ export function MenuControlCenterWindow({
   });
   const [earthScale, setEarthScale] = useState<number>(() => {
     const val = localStorage.getItem("angel_earth_scale");
-    return val ? parseFloat(val) : 1.0;
+    const parsed = val ? parseFloat(val) : 0.62;
+    if (isNaN(parsed)) return 0.62;
+    return Math.min(1.0, Math.max(0.1, parsed));
   });
   const [weatherFx, setWeatherFx] = useState<boolean>(() => {
     return localStorage.getItem("angel_earth_weather_fx") !== "false";
@@ -391,12 +407,15 @@ export function MenuControlCenterWindow({
   });
   const [selectedModel, setSelectedModel] = useState<string>(() => {
     const saved = localStorage.getItem("angel_primary_model");
-    if (saved && (saved.includes("3.8") || saved === "gemini-3.8-flash" || saved === "gemini-2.5-flash")) {
-      localStorage.setItem("angel_primary_model", "gemini-2.5-pro");
-      return "gemini-2.5-pro";
+    if (saved && (saved.includes("3.8") || saved === "gemini-3.8-flash" || saved === "gemini-2.5-flash-preview")) {
+      localStorage.setItem("angel_primary_model", "Auto");
+      return "Auto";
     }
     return saved || "Auto";
   });
+  const [youtubeRoutine, setYoutubeRoutine] = useState<MorningYoutubeRoutineConfig>(() =>
+    loadMorningYoutubeRoutine()
+  );
   const [toolCalling, setToolCalling] = useState<boolean>(() => {
     return localStorage.getItem("angel_tool_calling") !== "false";
   });
@@ -422,11 +441,23 @@ export function MenuControlCenterWindow({
   const [showApiKeys, setShowApiKeys] = useState<boolean>(false);
   const [discoveringGeminiModels, setDiscoveringGeminiModels] = useState<boolean>(false);
   const [isPrewarmingVoice, setIsPrewarmingVoice] = useState<boolean>(false);
+  const [googleLiveEnabled, setGoogleLiveEnabled] = useState<boolean>(() => isGoogleLiveModeEnabled());
+  const [googleLiveStatus, setGoogleLiveStatus] = useState<GoogleLiveStatus>("Fallback / Ready");
+
+  useEffect(() => {
+    const onLiveStatus = (e: any) => {
+      if (e?.detail?.status) setGoogleLiveStatus(e.detail.status);
+      if (typeof e?.detail?.enabled === "boolean") setGoogleLiveEnabled(e.detail.enabled);
+    };
+    window.addEventListener("angel-google-live-status", onLiveStatus);
+    return () => window.removeEventListener("angel-google-live-status", onLiveStatus);
+  }, []);
 
   const handleUpdateProvider = (id: string, updates: Partial<AIProviderConfig>) => {
     setProviders((prev) => {
       const next = prev.map((p) => (p.id === id ? { ...p, ...updates } : p));
       saveAIProviders(next);
+      window.dispatchEvent(new CustomEvent("angel-models-updated"));
       return next;
     });
   };
@@ -475,6 +506,11 @@ export function MenuControlCenterWindow({
       });
       setSelectedModel(res.autoSelected);
       localStorage.setItem("angel_primary_model", res.autoSelected);
+      window.dispatchEvent(
+        new CustomEvent("angel-model-changed", {
+          detail: { model: res.autoSelected, provider: provider.id },
+        })
+      );
       showToast(`Discovered ${res.models.length} live Gemini models! Auto-selected: ${res.autoSelected}`);
     } catch (err: any) {
       showToast(`Gemini model discovery failed: ${err?.message || err}`);
@@ -573,6 +609,11 @@ export function MenuControlCenterWindow({
       });
       setSelectedModel(result.models[0]);
       localStorage.setItem("angel_primary_model", result.models[0]);
+      window.dispatchEvent(
+        new CustomEvent("angel-model-changed", {
+          detail: { model: result.models[0], provider: provider.id },
+        })
+      );
       showToast(`Detected ${result.models.length} local models: ${result.models.slice(0, 3).join(", ")}...`);
     } else {
       showToast(result.message);
@@ -1733,6 +1774,125 @@ export function MenuControlCenterWindow({
                   </div>
                 </div>
 
+                {/* DAILY MORNING YOUTUBE AUDIO ROUTINE */}
+                <div className="p-5 rounded-2xl bg-white/5 border border-white/10 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="text-sm font-bold text-white flex items-center gap-2">
+                      <Volume2 size={15} className="text-rose-400" />
+                      <span>Daily Morning YouTube Audio Routine</span>
+                    </div>
+                    <label className="flex items-center gap-2 text-xs text-slate-200 cursor-pointer">
+                      <input
+                        type="checkbox"
+                        checked={youtubeRoutine.enabled}
+                        onChange={(e) => {
+                          const next = { ...youtubeRoutine, enabled: e.target.checked };
+                          setYoutubeRoutine(next);
+                          saveMorningYoutubeRoutine(next);
+                        }}
+                        className="accent-cyan-400"
+                      />
+                      <span>Enabled</span>
+                    </label>
+                  </div>
+
+                  <div className="grid grid-cols-1 md:grid-cols-4 gap-2 text-xs">
+                    <div>
+                      <label className="block text-[10.5px] text-slate-400 mb-1">Daily Time</label>
+                      <input
+                        type="time"
+                        value={youtubeRoutine.triggerTime}
+                        onChange={(e) => setYoutubeRoutine({ ...youtubeRoutine, triggerTime: e.target.value })}
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white"
+                      />
+                    </div>
+                    <div className="md:col-span-2">
+                      <label className="block text-[10.5px] text-slate-400 mb-1">Search Query or YouTube URL</label>
+                      <input
+                        type="text"
+                        value={youtubeRoutine.queryOrUrl}
+                        onChange={(e) => setYoutubeRoutine({ ...youtubeRoutine, queryOrUrl: e.target.value })}
+                        placeholder="Krishnan songs or https://youtube.com/..."
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-[10.5px] text-slate-400 mb-1">Target Device</label>
+                      <select
+                        value={youtubeRoutine.target}
+                        onChange={(e) =>
+                          setYoutubeRoutine({
+                            ...youtubeRoutine,
+                            target: e.target.value as "desktop" | "mobile",
+                          })
+                        }
+                        className="w-full px-2.5 py-1.5 rounded-lg bg-black/40 border border-white/10 text-white"
+                      >
+                        <option value="desktop">Desktop Browser</option>
+                        <option value="mobile">Connected Mobile / Companion</option>
+                      </select>
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-1 text-xs">
+                    <div className="flex items-center gap-3">
+                      <div className="flex items-center gap-1.5">
+                        <span className="text-slate-400">Play Duration (mins):</span>
+                        <input
+                          type="number"
+                          min={1}
+                          max={240}
+                          value={youtubeRoutine.durationMinutes}
+                          onChange={(e) =>
+                            setYoutubeRoutine({
+                              ...youtubeRoutine,
+                              durationMinutes: Math.max(1, parseInt(e.target.value || "20", 10)),
+                            })
+                          }
+                          className="w-16 px-2 py-1 rounded-lg bg-black/40 border border-white/10 text-white font-mono"
+                        />
+                      </div>
+                      <label className="flex items-center gap-1.5 text-slate-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={youtubeRoutine.autoStop}
+                          onChange={(e) => setYoutubeRoutine({ ...youtubeRoutine, autoStop: e.target.checked })}
+                          className="accent-emerald-400"
+                        />
+                        <span>Auto-Stop when duration completes</span>
+                      </label>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          saveMorningYoutubeRoutine(youtubeRoutine);
+                          showToast("Morning YouTube Routine saved!");
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-200 font-bold"
+                      >
+                        Save Routine
+                      </button>
+                      <button
+                        type="button"
+                        onClick={async () => {
+                          saveMorningYoutubeRoutine(youtubeRoutine);
+                          try {
+                            const res = await triggerMorningYoutubeRoutine(youtubeRoutine, cloudBrain);
+                            showToast(res.message);
+                          } catch (err: any) {
+                            showToast(`Routine error: ${err?.message || err}`);
+                          }
+                        }}
+                        className="px-3 py-1.5 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/40 text-rose-200 font-bold"
+                      >
+                        Test Routine Now
+                      </button>
+                    </div>
+                  </div>
+                </div>
+
                 {/* WELLNESS BREAK TIMER */}
                 <div className="p-4 rounded-xl bg-white/5 border border-white/10 flex flex-wrap items-center justify-between gap-3">
                   <div>
@@ -1784,115 +1944,6 @@ export function MenuControlCenterWindow({
                     <div>[OK] Global Alt+Space Co-Pilot Hook Registered</div>
                     <div>[OK] 2D &amp; 3D Companion Engines Ready (No stray overlays)</div>
                     <div>[OK] OmniRoute Smart Auto-Router &amp; Live Model Sync Active</div>
-                  </div>
-                </div>
-
-                {/* 2D ANIMATED COMPANION ENGINE (8 ACTION STATES & CUSTOM SPRITE) */}
-                <div className="p-5 rounded-2xl bg-white/5 border border-white/10 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <div className="text-sm font-bold text-white flex items-center gap-2">
-                        <Sparkles size={15} className="text-cyan-400" />
-                        <span>2D Animated Companion Engine (8 States &amp; Lip-Sync)</span>
-                      </div>
-                      <p className="text-[11px] text-slate-400 mt-0.5">
-                        Upload a custom 2D character sprite or select a local preset, and test any of the 8 animation states.
-                      </p>
-                    </div>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        onClick={() => {
-                          localStorage.setItem("angel_2d_avatar_image", "/assets/avatar/angel_2d_default.png");
-                          window.dispatchEvent(new Event("angel-2d-avatar-changed"));
-                          emit("angel-2d-avatar-changed", { src: "/assets/avatar/angel_2d_default.png" }).catch(() => {});
-                          showToast("Selected Default Angel 2D Sprite!");
-                        }}
-                        className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-slate-200 font-semibold"
-                      >
-                        Preset: Angel Blue/Gold
-                      </button>
-                      <button
-                        onClick={() => {
-                          localStorage.setItem("angel_2d_avatar_image", "/angel_primary.png");
-                          window.dispatchEvent(new Event("angel-2d-avatar-changed"));
-                          emit("angel-2d-avatar-changed", { src: "/angel_primary.png" }).catch(() => {});
-                          showToast("Selected Primary Hologram Sprite!");
-                        }}
-                        className="px-2.5 py-1 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] text-slate-200 font-semibold"
-                      >
-                        Preset: Hologram
-                      </button>
-                      <label className="px-3 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-200 text-[11px] font-bold cursor-pointer transition">
-                        <span>Upload 2D Image</span>
-                        <input
-                          type="file"
-                          accept="image/png,image/jpeg,image/webp,image/gif"
-                          className="hidden"
-                          onChange={(e) => {
-                            const file = e.target.files?.[0];
-                            if (!file) return;
-                            const reader = new FileReader();
-                            reader.onload = () => {
-                              if (typeof reader.result === "string") {
-                                localStorage.setItem("angel_2d_avatar_image", reader.result);
-                                window.dispatchEvent(new Event("angel-2d-avatar-changed"));
-                                emit("angel-2d-avatar-changed", { src: reader.result }).catch(() => {});
-                                showToast(`2D Companion Image "${file.name}" applied!`);
-                              }
-                            };
-                            reader.readAsDataURL(file);
-                          }}
-                        />
-                      </label>
-                    </div>
-                  </div>
-
-                  {/* Quick 8-State Preview Switcher */}
-                  <div className="flex flex-wrap items-center gap-1.5 pt-1">
-                    {(
-                      [
-                        { id: "idle", label: "Idle" },
-                        { id: "listening", label: "Listening" },
-                        { id: "thinking", label: "Thinking" },
-                        { id: "speaking", label: "Speaking" },
-                        { id: "greeting", label: "Greeting" },
-                        { id: "alert", label: "Alert" },
-                        { id: "happy", label: "Happy" },
-                        { id: "cursor_tracking", label: "Cursor Tracking" },
-                      ] as const
-                    ).map((st) => (
-                      <button
-                        key={st.id}
-                        onClick={() => {
-                          emit("angel-2d-state-preview", { state: st.id }).catch(() => {});
-                          showToast(`Previewing 2D State: ${st.label}`);
-                        }}
-                        className="px-2.5 py-1 rounded-lg bg-black/40 hover:bg-cyan-500/20 border border-white/10 hover:border-cyan-400/50 text-[11px] text-slate-200 transition"
-                      >
-                        {st.label}
-                      </button>
-                    ))}
-                    <button
-                      onClick={() => {
-                        emit("angel-2d-state-preview", { state: null }).catch(() => {});
-                        showToast("2D State reset to Live Auto");
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-emerald-500/15 border border-emerald-400/40 text-[11px] text-emerald-200 font-bold"
-                    >
-                      Auto Live
-                    </button>
-                    <button
-                      onClick={() => {
-                        const cur = localStorage.getItem("angel_2d_cursor_tracking") !== "false";
-                        const next = !cur;
-                        localStorage.setItem("angel_2d_cursor_tracking", next.toString());
-                        emit("angel-2d-cursor-toggle", { enabled: next }).catch(() => {});
-                        showToast(next ? "2D Cursor Tracking Enabled" : "2D Cursor Tracking Paused");
-                      }}
-                      className="px-2.5 py-1 rounded-lg bg-cyan-500/15 border border-cyan-400/40 text-[11px] text-cyan-200 font-bold"
-                    >
-                      Toggle Cursor Tracking
-                    </button>
                   </div>
                 </div>
 
@@ -2113,6 +2164,46 @@ export function MenuControlCenterWindow({
                         </tbody>
                       </table>
                     </div>
+                  </div>
+
+                  {/* GOOGLE LIVE API (GEMINI LIVE WEBSOCKET) */}
+                  <div className="p-3.5 rounded-2xl bg-cyan-950/30 border border-cyan-400/30 flex flex-wrap items-center justify-between gap-3">
+                    <div>
+                      <div className="text-xs font-bold text-white flex items-center gap-2">
+                        <Sparkles size={14} className="text-cyan-400" />
+                        <span>Google Live API (Gemini Multimodal Live WebSocket)</span>
+                        <span
+                          className={`px-2 py-0.5 rounded-full text-[9.5px] font-mono font-bold border ${
+                            googleLiveStatus === "Live Connected"
+                              ? "bg-emerald-500/20 border-emerald-400/50 text-emerald-300"
+                              : googleLiveStatus === "Connecting"
+                              ? "bg-amber-500/20 border-amber-400/50 text-amber-300"
+                              : "bg-cyan-500/15 border-cyan-400/40 text-cyan-200"
+                          }`}
+                        >
+                          {googleLiveStatus}
+                        </span>
+                      </div>
+                      <p className="text-[11px] text-slate-400 mt-0.5">
+                        Reuses your existing Gemini API key ({resolveExistingGeminiApiKey() ? "Key Detected" : "Add Gemini Key below"}) for low-latency Tamil voice &amp; Barge-in.
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !googleLiveEnabled;
+                        setGoogleLiveEnabled(next);
+                        setGoogleLiveModeEnabled(next);
+                        showToast(next ? "Google Live API Voice Mode Enabled" : "Switched to Standard AI Brain Mode");
+                      }}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                        googleLiveEnabled
+                          ? "bg-emerald-500/20 border-emerald-400 text-emerald-200"
+                          : "bg-black/40 border-white/10 text-slate-300"
+                      }`}
+                    >
+                      {googleLiveEnabled ? "Google Live API: ON" : "Standard Mode"}
+                    </button>
                   </div>
 
                   {/* TABLE 2: OFFLINE & LOCAL ENGINE */}
@@ -2495,18 +2586,18 @@ export function MenuControlCenterWindow({
                       );
                     })()}
 
-                    {/* Model Dropdown & Test Connection Row */}
+                    {/* Live Models & Test Connection Row */}
                     <div className="pt-2 space-y-2 border-t border-white/10">
                       <div>
                         <div className="flex items-center justify-between mb-1">
                           <label className="text-xs font-semibold text-slate-200">
-                            Model
+                            Live / Available Model
                           </label>
                           {activeProvider.id === "gemini" && (
                             <div className="flex items-center gap-2">
                               {activeProvider.availableModels && activeProvider.availableModels.length > 0 && (
                                 <span className="px-2 py-0.5 rounded-full text-[10px] font-mono bg-cyan-950/80 border border-cyan-400/40 text-cyan-300">
-                                  Auto-Detected Live Models ({activeProvider.availableModels.length} available) • Auto-Selected: {activeProvider.defaultModel}
+                                  Auto-Detected Live Models ({activeProvider.availableModels.length} available)
                                 </span>
                               )}
                               <button
@@ -2528,14 +2619,14 @@ export function MenuControlCenterWindow({
                           </div>
                         ) : (
                           <select
-                            value={activeProvider.defaultModel}
+                            value={activeProvider.defaultModel || "Auto"}
                             onChange={(e) => handleChangeProviderModel(activeProvider.id, e.target.value)}
                             className="w-full px-3 py-2 rounded-xl bg-black/60 border border-white/15 text-xs font-mono text-slate-100 focus:outline-none focus:border-cyan-400 transition"
                           >
-                            {(activeProvider.availableModels && activeProvider.availableModels.length > 0
-                              ? activeProvider.availableModels
-                              : [activeProvider.defaultModel]
-                            ).map((m) => (
+                            <option value="Auto" className="bg-slate-900 text-white">
+                              Auto (Smart Failover)
+                            </option>
+                            {(activeProvider.availableModels || []).map((m) => (
                               <option key={m} value={m} className="bg-slate-900 text-white">
                                 {m}
                               </option>
@@ -2681,6 +2772,8 @@ export function MenuControlCenterWindow({
                       />
                     </div>
                   </div>
+
+                  <ModelRoutingAuditPanel brain={cloudBrain} showRouting={true} showAuditLog={true} />
 
                   {/* Save AI Brain Config Button */}
                   <button
@@ -2898,13 +2991,13 @@ export function MenuControlCenterWindow({
                       </div>
                       <div>
                         <div className="flex justify-between text-xs text-slate-300 mb-1">
-                          <span>3D Core Size / Scale (All 4 Cores): {earthScale.toFixed(2)}x</span>
-                          <span className="text-[11px] text-slate-400 font-mono">Range: 0.5x – 1.8x</span>
+                          <span>3D Core Size / Scale (All 4 Cores): {Math.round(earthScale * 100)}% ({earthScale.toFixed(2)}x)</span>
+                          <span className="text-[11px] text-slate-400 font-mono">Range: 10% – 100%</span>
                         </div>
                         <input
                           type="range"
-                          min="0.5"
-                          max="1.8"
+                          min="0.10"
+                          max="1.0"
                           step="0.05"
                           value={earthScale}
                           onChange={(e) => {
@@ -3819,6 +3912,31 @@ export function MenuControlCenterWindow({
                         Fully offline local ONNX Piper neural speech with zero internet requirement.
                       </div>
                     </button>
+
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const next = !googleLiveEnabled;
+                        setGoogleLiveEnabled(next);
+                        setGoogleLiveModeEnabled(next);
+                        showToast(next ? "Google Live API Real-Time Voice Enabled" : "Google Live API Paused");
+                      }}
+                      className={`p-3 rounded-xl border text-left transition sm:col-span-2 ${
+                        googleLiveEnabled
+                          ? "bg-emerald-500/15 border-emerald-400/60 text-emerald-100 shadow-sm"
+                          : "bg-black/20 border-white/10 text-slate-300 hover:border-white/20"
+                      }`}
+                    >
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs font-bold">Google Live API (Real-Time Tamil Voice + Barge-in)</span>
+                        <span className="px-2 py-0.5 rounded text-[9px] font-mono font-bold bg-cyan-500/20 text-cyan-200">
+                          {googleLiveStatus}
+                        </span>
+                      </div>
+                      <div className="text-[10px] text-slate-400 mt-1">
+                        Streams 16kHz/24kHz Gemini Live audio using your existing AI Brain Gemini key ({resolveExistingGeminiApiKey() ? "Key Active" : "Needs Gemini Key"}).
+                      </div>
+                    </button>
                   </div>
                 </div>
 
@@ -4095,6 +4213,109 @@ export function MenuControlCenterWindow({
                   </div>
                 </div>
 
+                {/* Custom Cloned Voice Reference & Cloud Voice Clone */}
+                <div className="p-4 rounded-xl bg-white/5 border border-cyan-400/25 space-y-3">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div>
+                      <div className="text-xs font-semibold text-white flex items-center gap-2">
+                        <Mic size={15} className="text-cyan-400" />
+                        <span>Custom Cloned Voice Reference &amp; Cloud Voice Clone</span>
+                      </div>
+                      <div className="text-[11px] text-slate-400 mt-0.5">
+                        Reference sample: <span className="font-mono text-cyan-300">{localStorage.getItem("angel_voice_ref_name") || voiceConfig.voiceRefName || "angel_voice_ref.wav"}</span>
+                      </div>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const refSrc = localStorage.getItem("angel_voice_ref") || "/assets/Voice/angel_voice_ref.wav";
+                          const audio = new Audio(refSrc);
+                          audio.play().catch(() => showToast("Unable to play reference audio sample."));
+                          showToast("Playing Angel Voice Reference Sample...");
+                        }}
+                        className="px-2.5 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-[11px] font-bold text-cyan-200 flex items-center gap-1.5"
+                      >
+                        <Volume2 size={13} />
+                        <span>Preview Reference</span>
+                      </button>
+                      <label className="px-2.5 py-1.5 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 border border-purple-400/40 text-[11px] font-bold text-purple-200 cursor-pointer">
+                        <span>Upload .wav / .mp3</span>
+                        <input
+                          type="file"
+                          accept="audio/*"
+                          className="hidden"
+                          onChange={(e) => {
+                            const file = e.target.files?.[0];
+                            if (!file) return;
+                            const reader = new FileReader();
+                            reader.onload = () => {
+                              try {
+                                localStorage.setItem("angel_voice_ref", String(reader.result || ""));
+                                localStorage.setItem("angel_voice_ref_name", file.name);
+                                setVoiceConfig((prev) => ({ ...prev, voiceRefName: file.name }));
+                                showToast(`Saved Voice Reference: ${file.name}`);
+                              } catch {
+                                showToast("Audio sample too large for localStorage; place angel_voice_ref.wav in public/assets/Voice/");
+                              }
+                            };
+                            reader.readAsDataURL(file);
+                          }}
+                        />
+                      </label>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <div>
+                      <label className="text-[11px] font-semibold text-slate-300 block mb-1">Cloud Voice Clone Provider</label>
+                      <select
+                        value={voiceConfig.voiceCloneProvider || "none"}
+                        onChange={(e) =>
+                          setVoiceConfig((prev) => ({ ...prev, voiceCloneProvider: e.target.value as any }))
+                        }
+                        className="w-full px-3 py-2 rounded-lg bg-black/40 border border-white/10 text-xs text-slate-200 focus:outline-none focus:border-cyan-400"
+                      >
+                        <option value="none">Disabled (Sub-50ms Native Fallback)</option>
+                        <option value="elevenlabs">ElevenLabs Voice Clone</option>
+                        <option value="fish_audio">Fish Audio Reference Clone</option>
+                        <option value="cartesia">Cartesia Sonic Clone</option>
+                        <option value="sarvam">Sarvam AI Tamil/Indian Voice</option>
+                      </select>
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-semibold text-slate-300 block mb-1">Voice Clone ID / Speaker ID</label>
+                      <input
+                        type="text"
+                        value={voiceConfig.voiceCloneId || ""}
+                        onChange={(e) => setVoiceConfig((prev) => ({ ...prev, voiceCloneId: e.target.value }))}
+                        placeholder="e.g. 21m00Tcm4TlvDq8ikWAM or meera"
+                        className="w-full px-3 py-2 rounded-lg bg-black/40 border border-white/10 text-xs font-mono text-slate-200 focus:outline-none focus:border-cyan-400"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-semibold text-slate-300 block mb-1">Voice Clone API Key</label>
+                      <input
+                        type="password"
+                        value={voiceConfig.voiceCloneApiKey || ""}
+                        onChange={(e) => setVoiceConfig((prev) => ({ ...prev, voiceCloneApiKey: e.target.value }))}
+                        placeholder="Paste provider API key (falls back offline if blank)"
+                        className="w-full px-3 py-2 rounded-lg bg-black/40 border border-white/10 text-xs font-mono text-slate-200 focus:outline-none focus:border-cyan-400"
+                      />
+                    </div>
+                    <div>
+                      <label className="text-[11px] font-semibold text-slate-300 block mb-1">Custom Endpoint (Optional)</label>
+                      <input
+                        type="text"
+                        value={voiceConfig.voiceCloneEndpoint || ""}
+                        onChange={(e) => setVoiceConfig((prev) => ({ ...prev, voiceCloneEndpoint: e.target.value }))}
+                        placeholder="Default provider REST endpoint"
+                        className="w-full px-3 py-2 rounded-lg bg-black/40 border border-white/10 text-xs font-mono text-slate-200 focus:outline-none focus:border-cyan-400"
+                      />
+                    </div>
+                  </div>
+                </div>
+
                 {/* Voice Test Buttons & Status */}
                 <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-3">
                   <div className="flex items-center justify-between">
@@ -4124,6 +4345,21 @@ export function MenuControlCenterWindow({
                     >
                       <Volume2 size={15} />
                       <span>Test English Voice ("Hello Raja...")</span>
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setVoiceTestStatus("Playing Natural Briefing Voice...");
+                        angelVoice.speak(
+                          "Hello Raja, good afternoon! All your systems are running smoothly, reminders are synced, and I am ready whenever you need me.",
+                          undefined,
+                          () => setVoiceTestStatus("")
+                        );
+                      }}
+                      className="px-4 py-2.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-xs font-bold flex items-center gap-2 transition shadow-sm"
+                    >
+                      <Sparkles size={15} />
+                      <span>Test Natural Briefing Voice</span>
                     </button>
                   </div>
                 </div>
@@ -5214,6 +5450,8 @@ export function MenuControlCenterWindow({
                     <span>Open CyberSecurity Window</span>
                   </button>
                 </div>
+
+                <ModelRoutingAuditPanel showRouting={false} showAuditLog={true} />
 
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
                   {/* Realtime Sentry */}

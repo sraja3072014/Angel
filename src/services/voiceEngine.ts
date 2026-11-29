@@ -13,7 +13,14 @@ export interface AngelVoiceConfig {
   volume: number; // 0 - 100, default 85
   speed: number; // 0.5 - 2.0, default 1.0
   pitch: number; // -20 - +20, default 0
+  voiceCloneProvider?: "none" | "elevenlabs" | "fish_audio" | "cartesia" | "sarvam";
+  voiceCloneId?: string;
+  voiceCloneApiKey?: string;
+  voiceCloneEndpoint?: string;
+  voiceRefName?: string;
 }
+
+export const DEFAULT_VOICE_REF_PATH = "/assets/Voice/angel_voice_ref.wav";
 
 export const DEFAULT_VOICE_CONFIG: AngelVoiceConfig = {
   preferredMic: "default",
@@ -25,6 +32,11 @@ export const DEFAULT_VOICE_CONFIG: AngelVoiceConfig = {
   volume: 85,
   speed: 1.0,
   pitch: 0,
+  voiceCloneProvider: "none",
+  voiceCloneId: "",
+  voiceCloneApiKey: "",
+  voiceCloneEndpoint: "",
+  voiceRefName: "angel_voice_ref.wav",
 };
 
 export function loadAngelVoiceConfig(): AngelVoiceConfig {
@@ -383,6 +395,8 @@ export class AngelVoiceEngine {
     const sessionId = this.currentSpeechSessionId;
 
     this.isSpeaking = true;
+    emit("angel-speech-start", { text: cleanText }).catch(() => {});
+    window.dispatchEvent(new CustomEvent("angel-speech-start", { detail: { text: cleanText } }));
     onStart?.();
 
     try {
@@ -449,35 +463,52 @@ export class AngelVoiceEngine {
           }).catch(() => {});
         }
 
-        // 1. Guaranteed Audible Speech via Native Windows Media Player (<15ms from disk cache)
-        try {
-          await invoke<string>("speak_tamil_native", {
-            text: sentence,
-            lang: targetLang,
-            gender,
-            volume: vol,
-            rate,
-          });
-        } catch (nativeErr) {
-          console.warn("speak_tamil_native fallback to synthesize_neural_tts:", nativeErr);
-          // Fallback: Web Audio / SAPI
+        // 0. Optional Cloud Voice Clone (ElevenLabs / Fish Audio / Cartesia / Sarvam) with automatic offline fallback
+        let spokeViaClone = false;
+        if (
+          voiceCfg.voiceCloneProvider &&
+          voiceCfg.voiceCloneProvider !== "none" &&
+          voiceCfg.voiceCloneId?.trim() &&
+          voiceCfg.voiceCloneApiKey?.trim()
+        ) {
           try {
-            const chosenVoice = hasTamil
-              ? gender === "male" ? "ta-IN-ValluvarNeural" : "ta-IN-PallaviNeural"
-              : gender === "male" ? "en-IN-PrabhatNeural" : (voiceCfg.voicePersona || "en-IN-NeerjaNeural");
-            const ratePercent = Math.round((rate - 1.0) * 100);
-            const pitchHz = voiceCfg.pitch ?? 0;
-            const base64Audio = await invoke<string>("synthesize_neural_tts", {
+            spokeViaClone = await this.trySpeakClonedVoice(sentence, voiceCfg, vol, rate);
+          } catch {
+            spokeViaClone = false;
+          }
+        }
+
+        // 1. Guaranteed Audible Speech via Native Windows Media Player (<15ms from disk cache)
+        if (!spokeViaClone) {
+          try {
+            await invoke<string>("speak_tamil_native", {
               text: sentence,
               lang: targetLang,
-              voice: chosenVoice,
-              ratePercent,
-              pitchHz,
+              gender,
+              volume: vol,
+              rate,
             });
+          } catch (nativeErr) {
+            console.warn("speak_tamil_native fallback to synthesize_neural_tts:", nativeErr);
+            // Fallback: Web Audio / SAPI
+            try {
+              const chosenVoice = hasTamil
+                ? gender === "male" ? "ta-IN-ValluvarNeural" : "ta-IN-PallaviNeural"
+                : gender === "male" ? "en-IN-PrabhatNeural" : (voiceCfg.voicePersona || "en-IN-NeerjaNeural");
+              const ratePercent = Math.round((rate - 1.0) * 100);
+              const pitchHz = voiceCfg.pitch ?? 0;
+              const base64Audio = await invoke<string>("synthesize_neural_tts", {
+                text: sentence,
+                lang: targetLang,
+                voice: chosenVoice,
+                ratePercent,
+                pitchHz,
+              });
 
-            await this.playAudioBase64(base64Audio, voiceCfg);
-          } catch {
-            await this.speakWebSpeech(sentence, hasTamil);
+              await this.playAudioBase64(base64Audio, voiceCfg);
+            } catch {
+              await this.speakWebSpeech(sentence, hasTamil);
+            }
           }
         }
 
@@ -492,6 +523,8 @@ export class AngelVoiceEngine {
     } finally {
       if (this.currentSpeechSessionId === sessionId) {
         this.isSpeaking = false;
+        emit("angel-speech-end", {}).catch(() => {});
+        window.dispatchEvent(new CustomEvent("angel-speech-end"));
         onEnd?.();
         this.resumeListeningIfActive();
       }
@@ -599,6 +632,88 @@ export class AngelVoiceEngine {
       utter.onerror = () => resolve();
       window.speechSynthesis.speak(utter);
     });
+  }
+
+  private async trySpeakClonedVoice(
+    text: string,
+    cfg: AngelVoiceConfig,
+    vol: number,
+    rate: number
+  ): Promise<boolean> {
+    const provider = cfg.voiceCloneProvider || "none";
+    const voiceId = (cfg.voiceCloneId || "").trim();
+    const apiKey = (cfg.voiceCloneApiKey || "").trim();
+    if (provider === "none" || !voiceId || !apiKey) return false;
+
+    const controller = new AbortController();
+    const timer = setTimeout(() => controller.abort(), 8000);
+    try {
+      let url = (cfg.voiceCloneEndpoint || "").trim();
+      let headers: Record<string, string> = { "Content-Type": "application/json" };
+      let body: any = { text };
+
+      if (provider === "elevenlabs") {
+        url = url || `https://api.elevenlabs.io/v1/text-to-speech/${encodeURIComponent(voiceId)}`;
+        headers["xi-api-key"] = apiKey;
+        body = { text, model_id: "eleven_multilingual_v2" };
+      } else if (provider === "fish_audio") {
+        url = url || "https://api.fish.audio/v1/tts";
+        headers["Authorization"] = `Bearer ${apiKey}`;
+        body = { text, reference_id: voiceId, format: "mp3" };
+      } else if (provider === "cartesia") {
+        url = url || "https://api.cartesia.ai/tts/bytes";
+        headers["X-API-Key"] = apiKey;
+        headers["Cartesia-Version"] = "2024-06-10";
+        body = {
+          model_id: "sonic-multilingual",
+          transcript: text,
+          voice: { mode: "id", id: voiceId },
+          output_format: { container: "mp3", encoding: "mp3", sample_rate: 44100 },
+        };
+      } else if (provider === "sarvam") {
+        url = url || "https://api.sarvam.ai/text-to-speech";
+        headers["api-subscription-key"] = apiKey;
+        body = { inputs: [text], target_language_code: "ta-IN", speaker: voiceId || "meera" };
+      }
+
+      const res = await fetch(url, {
+        method: "POST",
+        headers,
+        body: JSON.stringify(body),
+        signal: controller.signal,
+      });
+      if (!res.ok) return false;
+
+      const contentType = res.headers.get("content-type") || "";
+      let audioUrl: string;
+      let revokeAfter = false;
+      if (contentType.includes("application/json")) {
+        const json = await res.json();
+        const b64 = json?.audios?.[0] || json?.audio || "";
+        if (!b64) return false;
+        audioUrl = b64.startsWith("data:") ? b64 : `data:audio/wav;base64,${b64}`;
+      } else {
+        const blob = await res.blob();
+        audioUrl = URL.createObjectURL(blob);
+        revokeAfter = true;
+      }
+
+      const audio = new Audio(audioUrl);
+      audio.volume = vol;
+      audio.playbackRate = Math.max(0.75, Math.min(1.4, rate));
+      this.currentAudio = audio;
+      await new Promise<void>((resolve) => {
+        audio.onended = () => resolve();
+        audio.onerror = () => resolve();
+        audio.play().catch(() => resolve());
+      });
+      if (revokeAfter) URL.revokeObjectURL(audioUrl);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      clearTimeout(timer);
+    }
   }
 
   private async tryPlayCustomAudio(url: string): Promise<boolean> {

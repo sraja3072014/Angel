@@ -248,20 +248,27 @@ export const DEFAULT_AI_PROVIDERS: AIProviderConfig[] = [
 
 export async function fetchGeminiLiveModels(apiKey: string): Promise<{ models: string[]; autoSelected: string }> {
   const trimmed = apiKey ? apiKey.trim() : "";
-  const fallbackModels = ["gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-1.5-flash", "gemini-1.5-pro"];
+  const fallbackModels = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"];
   if (!trimmed) {
     return {
       models: fallbackModels,
-      autoSelected: "gemini-2.0-flash",
+      autoSelected: "gemini-2.5-flash",
     };
   }
 
   try {
-    const res = await fetchWithTimeout(
-      `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(trimmed)}`,
+    let res = await fetchWithTimeout(
+      `https://generativelanguage.googleapis.com/v1/models?key=${encodeURIComponent(trimmed)}`,
       { method: "GET" },
-      8000
+      6000
     );
+    if (!res.ok) {
+      res = await fetchWithTimeout(
+        `https://generativelanguage.googleapis.com/v1beta/models?key=${encodeURIComponent(trimmed)}`,
+        { method: "GET" },
+        6000
+      );
+    }
     if (!res.ok) {
       throw new Error(`HTTP ${res.status}`);
     }
@@ -486,12 +493,18 @@ export function loadAIProviders(): AIProviderConfig[] {
             ? existing.availableModels
             : def.availableModels;
 
-        // Auto-migrate stale Gemini models to gemini-2.0-flash / gemini-2.5-pro
+        // Auto-migrate stale Gemini models while preserving live-discovered models
         if (def.id === "gemini") {
-          if (!defModel || defModel.includes("3.8") || defModel.includes("3.5") || defModel === "gemini-2.5-flash-preview") {
-            defModel = "gemini-2.0-flash";
+          const isStale = (m: string) =>
+            !m || m.includes("3.8") || m.includes("3.5") || m === "gemini-2.5-flash-preview";
+          const cleanedAvail = (availModels || []).filter((m) => !isStale(m));
+          availModels =
+            cleanedAvail.length > 0
+              ? cleanedAvail
+              : ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"];
+          if (isStale(defModel)) {
+            defModel = availModels[0] || "gemini-2.5-flash";
           }
-          availModels = ["gemini-2.0-flash", "gemini-2.5-flash", "gemini-2.5-pro", "gemini-1.5-flash", "gemini-1.5-pro"];
         }
 
         if (def.id === "freellmapi") {
@@ -565,9 +578,9 @@ export function loadAIProviders(): AIProviderConfig[] {
       const currentPrimary = localStorage.getItem("angel_primary_model");
       if (
         currentPrimary &&
-        (currentPrimary.includes("3.8") || currentPrimary.includes("3.5") || currentPrimary === "gemini-2.5-flash")
+        (currentPrimary.includes("3.8") || currentPrimary.includes("3.5") || currentPrimary === "gemini-2.5-flash-preview")
       ) {
-        localStorage.setItem("angel_primary_model", "gemini-2.5-pro");
+        localStorage.setItem("angel_primary_model", "gemini-2.5-flash");
       }
     } catch {}
 
@@ -1354,6 +1367,7 @@ export interface GeminiAskOptions {
   screenBase64?: string;
   onChunk?: (partialText: string) => void;
   onFirstSentence?: (firstSentence: string) => void;
+  skipCache?: boolean;
 }
 
 export const DEFAULT_SYSTEM_INSTRUCTION = `You are Angel, an ultra-fast sovereign Windows 11 desktop AI companion built for Raja.
@@ -1776,14 +1790,10 @@ Never use destructive commands (rm, del, format).`;
     }
 
     const cleanModelName = (m: string) => m.replace(/^(models\/)+/, "").trim();
-    const ladder = ["gemini-2.5-pro", "gemini-2.0-flash", "gemini-1.5-pro", "gemini-1.5-flash"];
+    const ladder = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"];
     if (provider.defaultModel) {
       const customModel = cleanModelName(provider.defaultModel);
-      if (
-        customModel &&
-        !customModel.includes("3.8") &&
-        customModel !== "gemini-2.5-flash"
-      ) {
+      if (customModel && !customModel.includes("3.8") && !customModel.includes("3.5")) {
         if (!ladder.includes(customModel)) {
           ladder.unshift(customModel);
         } else {
@@ -2082,7 +2092,7 @@ Never use destructive commands (rm, del, format).`;
     const classification = classifyPromptIntent(userPrompt);
 
     // 0. Smart LRU Cache (<5ms resolution for non-dynamic queries)
-    const cachedResponse = brainCache.get(userPrompt);
+    const cachedResponse = options?.skipCache ? null : brainCache.get(userPrompt);
     if (cachedResponse) {
       this.lastDiagnostics = {
         selectedBrain: "Smart LRU Cache (<5ms)",
@@ -2124,12 +2134,21 @@ Never use destructive commands (rm, del, format).`;
     const activeModel = localStorage.getItem("angel_primary_model") || "Auto";
     const autoFailover = localStorage.getItem("angel_ai_failover") !== "false";
     const temperature = parseFloat(localStorage.getItem("angel_brain_temperature") || "0.7");
-    const systemInstruction = localStorage.getItem("angel_custom_system_prompt") || DEFAULT_SYSTEM_INSTRUCTION;
+    const baseSystemInstruction = localStorage.getItem("angel_custom_system_prompt") || DEFAULT_SYSTEM_INSTRUCTION;
+    const localTimestamp = new Date().toString();
+    const withClock = `${baseSystemInstruction}\n\nCURRENT LOCAL SYSTEM DATE & TIME: ${localTimestamp}`;
+    const hasTamilScript = /[\u0B80-\u0BFF]/.test(userPrompt);
+    const systemInstruction = hasTamilScript
+      ? `${withClock}\n\nSTRICT TAMIL RESPONSE LOCK: The user wrote or spoke in TAMIL (possibly with English technical words like file, folder, build, weather, time, API, voice). You MUST reply strictly in natural, clear TAMIL (Tamil Unicode) ONLY. Do NOT reply in English and do NOT add unsolicited English translations.`
+      : withClock;
 
     // 1. Prioritize explicitly selected provider (e.g., "ollama", "gemini", "groq", "openrouter")
+    const normalizedProviderId = activeProviderId.includes("::")
+      ? activeProviderId.split("::")[0]
+      : activeProviderId;
     let targetProvider: AIProviderConfig | undefined;
-    if (activeProviderId && activeProviderId !== "auto") {
-      targetProvider = providers.find((p) => p.id === activeProviderId);
+    if (normalizedProviderId && normalizedProviderId !== "auto") {
+      targetProvider = providers.find((p) => p.id === normalizedProviderId);
     }
     if (!targetProvider && activeModel !== "Auto" && activeModel !== "auto-smart") {
       targetProvider = providers.find(
@@ -2143,6 +2162,27 @@ Never use destructive commands (rm, del, format).`;
     if (!targetProvider) {
       targetProvider = providers.find((p) => p.id === "auto") || providers[0];
     }
+
+    // Ensure selected provider uses activeModel if it belongs to this provider, or auto-picks a healthy model
+    const resolveEffectiveProvider = (p: AIProviderConfig): AIProviderConfig => {
+      const avail = (p.availableModels || []).filter((m) => m && !m.includes("3.8") && !m.includes("3.5"));
+      let chosenModel = p.defaultModel;
+      if (
+        targetProvider &&
+        p.id === targetProvider.id &&
+        activeModel &&
+        activeModel !== "Auto" &&
+        activeModel !== "auto-smart" &&
+        activeModel !== p.id &&
+        (avail.length === 0 || avail.includes(activeModel) || activeModel === p.defaultModel)
+      ) {
+        chosenModel = activeModel;
+      }
+      if (!chosenModel || (avail.length > 0 && !avail.includes(chosenModel))) {
+        chosenModel = avail[0] || p.defaultModel || p.id;
+      }
+      return chosenModel !== p.defaultModel ? { ...p, defaultModel: chosenModel } : p;
+    };
 
     // Dynamic Intent-based routing order (Cloud first for fast online response, Ollama offline fallback)
     let priorityOrder = [
@@ -2191,7 +2231,17 @@ Never use destructive commands (rm, del, format).`;
     };
 
     const executionList: AIProviderConfig[] = [];
-    if (targetProvider.id === "auto") {
+    if (screenImageBase64) {
+      // Prioritize vision-capable providers (Gemini / Antigravity / OpenAI) when screen image is attached
+      const visionOrder = ["gemini", "antigravity", "openai"];
+      for (const vid of visionOrder) {
+        const found = providers.find((p) => p.id === vid);
+        if (found && isConfigured(found)) {
+          executionList.push(found);
+        }
+      }
+    }
+    if (executionList.length === 0 && targetProvider.id === "auto") {
       for (const pid of priorityOrder) {
         const found = providers.find((p) => p.id === pid);
         if (found && isConfigured(found)) {
@@ -2227,7 +2277,7 @@ Never use destructive commands (rm, del, format).`;
     let failoverRecoveryCount = 0;
 
     for (let i = 0; i < executionList.length; i++) {
-      const provider = executionList[i];
+      const provider = resolveEffectiveProvider(executionList[i]);
       try {
         let fullText = "";
 
@@ -2294,6 +2344,7 @@ export const cloudBrain = new CloudBrainService();
 
 export interface VerifiedDashboardModel {
   id: string;
+  providerId: string;
   label: string;
   category: "router" | "online" | "offline";
   modelId: string;
@@ -2310,6 +2361,7 @@ export function getVerifiedDashboardModels(): VerifiedDashboardModel[] {
   const list: VerifiedDashboardModel[] = [
     {
       id: "auto",
+      providerId: "auto",
       label: "Auto Smart Router (Online + Offline)",
       category: "router",
       modelId: "auto-smart",
@@ -2319,19 +2371,40 @@ export function getVerifiedDashboardModels(): VerifiedDashboardModel[] {
   for (const p of providers) {
     if (p.id === "auto" || !p.enabled) continue;
     const hasKey =
-      Boolean(p.apiKey?.trim()) ||
+      extractKeysList(p.apiKey).length > 0 ||
       ((p.id === "gemini" || p.id === "antigravity") && Boolean(cfg.geminiKey?.trim()));
     const isLocal = p.category === "local";
     const isVerified = p.status === "verified" || p.status === "ready" || p.status === "local_ready";
 
     if (isLocal || hasKey || isVerified) {
-      const primaryModel = p.defaultModel || p.availableModels?.[0] || p.id;
+      const healthyAvail = (p.availableModels || []).filter(
+        (m) => m && !m.includes("3.8") && !m.includes("3.5") && m !== "gemini-2.5-flash-preview"
+      );
+      let primaryModel = p.defaultModel;
+      if (!primaryModel || (healthyAvail.length > 0 && !healthyAvail.includes(primaryModel))) {
+        primaryModel = healthyAvail[0] || p.defaultModel || p.id;
+      }
+
+      const category: "online" | "offline" = isLocal ? "offline" : "online";
       list.push({
         id: p.id,
+        providerId: p.id,
         label: `${p.name} (${primaryModel})`,
-        category: isLocal ? "offline" : "online",
+        category,
         modelId: primaryModel,
       });
+
+      // Include additional live-discovered / available models for quick switching
+      const extras = healthyAvail.filter((m) => m !== primaryModel).slice(0, 4);
+      for (const extraModel of extras) {
+        list.push({
+          id: `${p.id}::${extraModel}`,
+          providerId: p.id,
+          label: `${p.name} (${extraModel})`,
+          category,
+          modelId: extraModel,
+        });
+      }
     }
   }
 

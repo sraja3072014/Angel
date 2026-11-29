@@ -1,4 +1,6 @@
 pub mod aegis_av;
+pub mod angel_brain_guard;
+pub mod angel_coding_tools;
 pub mod companion_avatar;
 pub mod os_automation;
 pub mod os_control;
@@ -1786,6 +1788,30 @@ fn write_generated_component(file_name: String, content: String) -> Result<Strin
     Ok(format!("src/components/generated/{trimmed}"))
 }
 
+fn resolve_agent_path(path: &str) -> Result<std::path::PathBuf, String> {
+    let mut trimmed = path.trim().to_string();
+    if trimmed.is_empty() {
+        return Err("File path cannot be empty".to_string());
+    }
+    if let Ok(home) = std::env::var("USERPROFILE") {
+        if trimmed == "~" {
+            trimmed = home.clone();
+        } else if let Some(rest) = trimmed.strip_prefix("~/").or_else(|| trimmed.strip_prefix("~\\")) {
+            trimmed = format!("{}\\{}", home, rest);
+        }
+        trimmed = trimmed
+            .replace("%USERPROFILE%", &home)
+            .replace("$env:USERPROFILE", &home)
+            .replace("$ENV:USERPROFILE", &home);
+    }
+    let candidate = std::path::PathBuf::from(&trimmed);
+    if candidate.is_absolute() {
+        Ok(candidate)
+    } else {
+        Ok(resolve_repo_root().join(candidate))
+    }
+}
+
 #[tauri::command]
 async fn agent_exec_shell(command: String) -> Result<serde_json::Value, String> {
     let trimmed = command.trim().to_string();
@@ -1797,17 +1823,26 @@ async fn agent_exec_shell(command: String) -> Result<serde_json::Value, String> 
         "format ",
         "format-volume",
         "clear-disk",
+        "diskpart",
+        "bcdedit",
+        "cipher /w",
         "rd /s /q c:\\",
         "rmdir /s /q c:\\",
         "del /s /q c:\\windows",
+        "del /f /s /q c:\\",
         "remove-item -recurse -force c:\\",
+        "rm -rf /",
+        "stop-computer",
+        "restart-computer",
     ];
     if blocked.iter().any(|b| lower.contains(b)) {
         return Err("Blocked destructive disk/system command by Angel Safety Guard".to_string());
     }
 
+    let repo_root = resolve_repo_root();
     tauri::async_runtime::spawn_blocking(move || {
         let mut cmd = Command::new("powershell");
+        cmd.current_dir(&repo_root);
         cmd.args(["-NoProfile", "-NonInteractive", "-Command", &trimmed]);
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
@@ -1829,32 +1864,18 @@ async fn agent_exec_shell(command: String) -> Result<serde_json::Value, String> 
 
 #[tauri::command]
 fn agent_read_file(path: String) -> Result<String, String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err("File path cannot be empty".to_string());
-    }
-    let candidate = std::path::PathBuf::from(trimmed);
-    let resolved = if candidate.is_absolute() {
-        candidate
-    } else {
-        resolve_repo_root().join(candidate)
-    };
+    let resolved = resolve_agent_path(&path)?;
     std::fs::read_to_string(&resolved)
         .map_err(|e| format!("Failed to read '{}': {e}", resolved.display()))
 }
 
 #[tauri::command]
 fn agent_write_file(path: String, content: String) -> Result<String, String> {
-    let trimmed = path.trim();
-    if trimmed.is_empty() {
-        return Err("File path cannot be empty".to_string());
+    let resolved = resolve_agent_path(&path)?;
+    let lower = resolved.to_string_lossy().to_lowercase();
+    if lower.starts_with("c:\\windows") || lower.starts_with("c:\\program files") {
+        return Err("Blocked write to protected Windows system directory by Angel Safety Guard".to_string());
     }
-    let candidate = std::path::PathBuf::from(trimmed);
-    let resolved = if candidate.is_absolute() {
-        candidate
-    } else {
-        resolve_repo_root().join(candidate)
-    };
     if let Some(parent) = resolved.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create parent dirs: {e}"))?;
@@ -1862,6 +1883,46 @@ fn agent_write_file(path: String, content: String) -> Result<String, String> {
     std::fs::write(&resolved, content.as_bytes())
         .map_err(|e| format!("Failed to write '{}': {e}", resolved.display()))?;
     Ok(resolved.to_string_lossy().to_string())
+}
+
+#[tauri::command]
+fn open_youtube_routine_url(url: String) -> Result<String, String> {
+    let trimmed = url.trim();
+    if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
+        return Err("Only http/https YouTube URLs are allowed".to_string());
+    }
+    #[cfg(target_os = "windows")]
+    {
+        Command::new("cmd")
+            .args(["/C", "start", "", trimmed])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed to open YouTube URL: {e}"))?;
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = trimmed;
+    }
+    Ok(format!("Opened {trimmed}"))
+}
+
+#[tauri::command]
+fn stop_youtube_routine_audio() -> Result<String, String> {
+    #[cfg(target_os = "windows")]
+    {
+        // VK_MEDIA_STOP (0xB2 = 178) stops active browser/media audio cleanly without closing browser tabs
+        Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "(New-Object -ComObject WScript.Shell).SendKeys([char]178)",
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map_err(|e| format!("Failed to send media stop key: {e}"))?;
+    }
+    Ok("Media stop signal sent".to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -1874,7 +1935,8 @@ pub fn run() {
                 let _ = window.maximize();
             }
 
-            // 1. Start 24/7 Aegis Folder Watcher
+            // 1. Start 24/7 Aegis Folder Watcher & Initialize Second Brain Layout
+            let _ = angel_brain_guard::ensure_second_brain_layout();
             aegis_av::start_realtime_watcher(app_handle.clone());
 
             // 2. Start Autonomous Background Scheduler & Watchdogs (60s ticker)
@@ -2159,6 +2221,21 @@ pub fn run() {
             agent_exec_shell,
             agent_read_file,
             agent_write_file,
+            angel_brain_guard::init_second_brain,
+            angel_brain_guard::get_second_brain_overview,
+            angel_brain_guard::read_second_brain_file,
+            angel_brain_guard::write_second_brain_research,
+            angel_brain_guard::update_second_brain_safety,
+            angel_brain_guard::get_action_audit_log,
+            angel_brain_guard::check_action_idempotency,
+            angel_brain_guard::record_action_audit,
+            angel_coding_tools::read_workspace_file,
+            angel_coding_tools::list_workspace_files,
+            angel_coding_tools::search_workspace_text,
+            angel_coding_tools::write_workspace_file,
+            angel_coding_tools::run_shell_command,
+            open_youtube_routine_url,
+            stop_youtube_routine_audio,
             run_github_backup
         ])
         .run(tauri::generate_context!())

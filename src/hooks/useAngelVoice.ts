@@ -1,313 +1,441 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { useMicVAD, utils } from "@ricky0123/vad-react";
-import { omniChatCompletion, sarvamSpeechToText, sarvamTextToSpeech } from "../services/omniRouteClient";
-import { angelVoice, speakText } from "../services/voiceEngine";
-import {
-  detectCreateSkillIntent,
-  generateAndSaveSkill,
-  getActiveSkillsSystemPrompt,
-} from "../services/skillEngine";
-import { AngelWorkspaceProfile, resolveLocalFallbackProfile } from "../services/supabaseAuth";
+import { angelVoice } from "../services/voiceEngine";
+import { AngelTamilLiveClient, GoogleLiveStatus, isGoogleLiveModeEnabled, setGoogleLiveModeEnabled, TamilLiveProposal } from "../services/angelTamilLive";
 
-export type CompanionMode =
-  | "idle"
-  | "tamil_riddles"
-  | "paatukku_paatu"
-  | "bible_quiz"
-  | "grace_church_admin";
+export type AngelHudState =
+  | "Ready"
+  | "Listening (Tamil)"
+  | "Converting to Text"
+  | "Thinking"
+  | "Speaking"
+  | "Awaiting Approval";
 
-export interface VoiceTurnMessage {
-  role: "user" | "assistant";
-  text: string;
-  mode: CompanionMode;
-  timestamp: string;
+export interface UseAngelVoiceOptions {
+  onProposal?: (proposal: TamilLiveProposal) => void;
+  onTranscriptFinalized?: (finalText: string) => void;
+  [key: string]: any;
 }
 
-const MODE_SYSTEM_PROMPTS: Record<CompanionMode, string> = {
-  idle:
-    "You are Angel, Raja's warm, realistic human-like AI companion and co-pilot for Grace Church Management. Reply naturally in the user's language (Tamil, Tanglish, or English) in concise spoken sentences.",
-  tamil_riddles:
-    "You are in Tamil Riddles (விடுகதை) companion game mode! Ask clever, playful Tamil riddles (விடுகதை), evaluate Raja's spoken answers warmly in Tamil/Tanglish, give hints if needed, and immediately pose the next fun riddle.",
-  paatukku_paatu:
-    "You are in Paatukku Paatu (பாட்டுக்குப் பாட்டு) Tamil song antakshari mode! Match the ending syllable/letter of the user's Tamil song line, sing/quote a classic or melodic Tamil song line starting with that syllable, and invite the next turn.",
-  bible_quiz:
-    "You are in Daily Bible Verse & Interactive Bible Quiz mode for Grace Church Management. Share an encouraging daily Bible verse in Tamil/English, log any spoken prayer notes cleanly, and ask engaging interactive Bible trivia questions.",
-  grace_church_admin:
-    "You are in Grace Church Management Admin Co-Pilot mode. Help Raja manage church events, announcements, member follow-ups, Sunday service schedules, and media assets efficiently in Tamil/English.",
-};
+export function broadcastAngelVoiceEvent(detail: {
+  hudState?: AngelHudState;
+  waveformLevel?: number;
+  liveTranscript?: string;
+  assistantReplyTa?: string;
+  samplePlaying?: boolean;
+  proposal?: TamilLiveProposal | null;
+}) {
+  window.dispatchEvent(new CustomEvent("angel-voice-hud-sync", { detail }));
+}
 
-export function useAngelVoice(profile?: AngelWorkspaceProfile) {
-  const [mode, setMode] = useState<CompanionMode>("idle");
-  const [continuousLoop, setContinuousLoop] = useState(false);
-  const [isSpeaking, setIsSpeaking] = useState(false);
-  const [isProcessing, setIsProcessing] = useState(false);
-  const [lastTranscript, setLastTranscript] = useState("");
-  const [lastReply, setLastReply] = useState("");
-  const [history, setHistory] = useState<VoiceTurnMessage[]>([]);
-
-  const isSpeakingRef = useRef(false);
-  const continuousLoopRef = useRef(false);
-  const modeRef = useRef<CompanionMode>("idle");
-  const ttsAudioRef = useRef<HTMLAudioElement | null>(null);
-  const speechStartTimeRef = useRef<number>(0);
+export function useAngelVoice(options?: UseAngelVoiceOptions) {
+  const [hudState, setHudState] = useState<AngelHudState>("Ready");
+  const [isListening, setIsListening] = useState(false);
+  const [isMuted, setIsMuted] = useState(() => localStorage.getItem("angel_voice_muted") === "true");
+  const [liveTranscript, setLiveTranscript] = useState("");
+  const [assistantReplyTa, setAssistantReplyTa] = useState("");
+  const [waveformLevel, setWaveformLevel] = useState(0);
+  const [samplePlaying, setSamplePlaying] = useState(false);
+  const [liveStatus, setLiveStatus] = useState<GoogleLiveStatus>("Fallback / Ready");
+  const [googleLiveEnabled, setGoogleLiveEnabledState] = useState<boolean>(() => isGoogleLiveModeEnabled());
 
   useEffect(() => {
-    continuousLoopRef.current = continuousLoop;
-  }, [continuousLoop]);
+    const onLiveStatus = (e: any) => {
+      if (e?.detail?.status) setLiveStatus(e.detail.status);
+      if (typeof e?.detail?.enabled === "boolean") setGoogleLiveEnabledState(e.detail.enabled);
+    };
+    window.addEventListener("angel-google-live-status", onLiveStatus);
+    return () => window.removeEventListener("angel-google-live-status", onLiveStatus);
+  }, []);
+
+  const liveClientRef = useRef<AngelTamilLiveClient | null>(null);
+  const recognitionRef = useRef<any>(null);
+  const sampleAudioRef = useRef<HTMLAudioElement | null>(null);
+  const audioCtxRef = useRef<AudioContext | null>(null);
+  const micStreamRef = useRef<MediaStream | null>(null);
+  const micRafRef = useRef<number>(0);
+  const rafRef = useRef<number>(0);
+  const interimTimerRef = useRef<number | null>(null);
+  const finalBufferRef = useRef<string>("");
+  const latestTranscriptRef = useRef<string>("");
+
+  if (!liveClientRef.current) {
+    liveClientRef.current = new AngelTamilLiveClient();
+  }
 
   useEffect(() => {
-    modeRef.current = mode;
-  }, [mode]);
+    broadcastAngelVoiceEvent({
+      hudState,
+      waveformLevel,
+      liveTranscript,
+      assistantReplyTa,
+      samplePlaying,
+    });
+  }, [hudState, waveformLevel, liveTranscript, assistantReplyTa, samplePlaying]);
 
-  const speakReply = useCallback(async (text: string) => {
-    if (!text.trim()) return;
-    isSpeakingRef.current = true;
-    setIsSpeaking(true);
+  const stopWaveformLoop = useCallback(() => {
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = 0;
+    }
+    if (micRafRef.current) {
+      cancelAnimationFrame(micRafRef.current);
+      micRafRef.current = 0;
+    }
+    if (micStreamRef.current) {
+      micStreamRef.current.getTracks().forEach((t) => t.stop());
+      micStreamRef.current = null;
+    }
+    setWaveformLevel(0);
+  }, []);
+
+  const interruptAndBargeIn = useCallback(() => {
+    angelVoice.stopSpeaking();
+    liveClientRef.current?.sendBargeInInterrupt();
+    if (sampleAudioRef.current) {
+      sampleAudioRef.current.pause();
+      sampleAudioRef.current.currentTime = 0;
+      sampleAudioRef.current = null;
+    }
+    setSamplePlaying(false);
+    if ("speechSynthesis" in window) {
+      try {
+        window.speechSynthesis.cancel();
+      } catch {}
+    }
+    if (rafRef.current) {
+      cancelAnimationFrame(rafRef.current);
+      rafRef.current = 0;
+    }
+    if (!isListening) setWaveformLevel(0);
+    setHudState(isListening ? "Listening (Tamil)" : "Ready");
+  }, [isListening]);
+
+  const speakTamil = useCallback(
+    async (textTa: string) => {
+      if (isMuted || !textTa.trim()) return;
+      setHudState("Speaking");
+      let pulseT = 0;
+      const pulse = () => {
+        pulseT += 0.18;
+        setWaveformLevel(0.28 + 0.55 * Math.abs(Math.sin(pulseT) * Math.cos(pulseT * 0.45)));
+        rafRef.current = requestAnimationFrame(pulse);
+      };
+      rafRef.current = requestAnimationFrame(pulse);
+
+      try {
+        await angelVoice.speak(
+          textTa,
+          () => setHudState("Speaking"),
+          () => {
+            if (rafRef.current) {
+              cancelAnimationFrame(rafRef.current);
+              rafRef.current = 0;
+            }
+            setWaveformLevel(0);
+            setHudState((cur) => (cur === "Awaiting Approval" ? cur : isListening ? "Listening (Tamil)" : "Ready"));
+          }
+        );
+      } catch {
+        if (rafRef.current) {
+          cancelAnimationFrame(rafRef.current);
+          rafRef.current = 0;
+        }
+        setWaveformLevel(0);
+        setHudState("Ready");
+      }
+    },
+    [isListening, isMuted]
+  );
+
+  const playVoiceSample = useCallback(() => {
+    interruptAndBargeIn();
+    const audio = new Audio("/audio/angel_voice.wav");
+    sampleAudioRef.current = audio;
+    setSamplePlaying(true);
+    setHudState("Speaking");
 
     try {
-      const hasTamil = /[\u0B80-\u0BFF]/.test(text);
-      const sarvamB64 = await sarvamTextToSpeech(text, hasTamil ? "ta-IN" : "en-IN");
-
-      if (sarvamB64) {
-        const audio = new Audio(`data:audio/wav;base64,${sarvamB64}`);
-        ttsAudioRef.current = audio;
-        audio.volume = 0.9;
-        await new Promise<void>((resolve) => {
-          audio.onended = () => resolve();
-          audio.onerror = () => resolve();
-          audio.play().catch(() => resolve());
-        });
-        ttsAudioRef.current = null;
-      } else {
-        await speakText(text);
-      }
-    } catch {
-      await speakText(text);
-    } finally {
-      isSpeakingRef.current = false;
-      setIsSpeaking(false);
-    }
-  }, []);
-
-  const duckOrStopTTSForBargeIn = useCallback(() => {
-    if (!isSpeakingRef.current) return;
-    // Duck first, then stop cleanly if genuine user speech continues
-    if (ttsAudioRef.current) {
-      ttsAudioRef.current.volume = 0.15;
-    }
-    setTimeout(() => {
-      if (Date.now() - speechStartTimeRef.current > 350 && isSpeakingRef.current) {
-        if (ttsAudioRef.current) {
-          ttsAudioRef.current.pause();
-          ttsAudioRef.current = null;
-        }
-        angelVoice.stopSpeaking();
-        isSpeakingRef.current = false;
-        setIsSpeaking(false);
-      }
-    }, 380);
-  }, []);
-
-  const processUserUtterance = useCallback(
-    async (utterance: string, overrideMode?: CompanionMode) => {
-      const clean = utterance.trim();
-      if (!clean) return;
-
-      setLastTranscript(clean);
-      setIsProcessing(true);
-
-      const lower = clean.toLowerCase();
-      let activeMode = overrideMode || modeRef.current;
-
-      // Detect Hands-Free Continuous Loop triggers
-      if (
-        lower.includes("keep talk with me") ||
-        clean.includes("என் கூட பேசிட்டே இரு") ||
-        lower.includes("continuous voice")
-      ) {
-        setContinuousLoop(true);
-        continuousLoopRef.current = true;
-      } else if (lower.includes("stop talking") || clean.includes("போதும் நிறுத்து")) {
-        setContinuousLoop(false);
-        continuousLoopRef.current = false;
-      }
-
-      // Detect Companion Game/Mode switches
-      if (clean.includes("விடுகதை") || lower.includes("riddle")) {
-        activeMode = "tamil_riddles";
-        setMode("tamil_riddles");
-      } else if (clean.includes("பாட்டுக்குப் பாட்டு") || lower.includes("paatukku")) {
-        activeMode = "paatukku_paatu";
-        setMode("paatukku_paatu");
-      } else if (lower.includes("bible") || clean.includes("பைபிள்") || lower.includes("prayer")) {
-        activeMode = "bible_quiz";
-        setMode("bible_quiz");
-      } else if (lower.includes("grace church") || lower.includes("church admin")) {
-        activeMode = "grace_church_admin";
-        setMode("grace_church_admin");
-      }
-
-      setHistory((prev) => [
-        ...prev.slice(-14),
-        {
-          role: "user",
-          text: clean,
-          mode: activeMode,
-          timestamp: new Date().toLocaleTimeString(),
-        },
-      ]);
-
-      try {
-        const activeProfile = profile || resolveLocalFallbackProfile();
-
-        // Check Self-Generating Skill creation intent
-        const newSkillTopic = detectCreateSkillIntent(clean);
-        if (newSkillTopic) {
-          const created = await generateAndSaveSkill(newSkillTopic, activeProfile);
-          const reply = `புதிய "${created.name}" உருவாக்கப்பட்டு விட்டது ராஜா! இனி நான் இந்த skill-ஐப் பயன்படுத்தி உங்களுக்கு உதவுவேன்.`;
-          setLastReply(reply);
-          setHistory((prev) => [
-            ...prev.slice(-14),
-            { role: "assistant", text: reply, mode: activeMode, timestamp: new Date().toLocaleTimeString() },
-          ]);
-          await speakReply(reply);
-          return reply;
-        }
-
-        const skillsPrompt = await getActiveSkillsSystemPrompt(activeProfile);
-        const contextPrompt = activeProfile.isRajaAdmin
-          ? "Primary User: Raja (Admin, Grace Church Management)."
-          : `Workspace User: ${activeProfile.fullName} (Isolated Workspace).`;
-
-        const systemMessage = `${MODE_SYSTEM_PROMPTS[activeMode]}\n${contextPrompt}${skillsPrompt}`;
-
-        const recentMessages = history.slice(-6).map((m) => ({
-          role: m.role,
-          content: m.text,
-        }));
-
-        const result = await omniChatCompletion([
-          { role: "system", content: systemMessage },
-          ...recentMessages,
-          { role: "user", content: clean },
-        ]);
-
-        setLastReply(result.text);
-        setHistory((prev) => [
-          ...prev.slice(-14),
-          {
-            role: "assistant",
-            text: result.text,
-            mode: activeMode,
-            timestamp: new Date().toLocaleTimeString(),
-          },
-        ]);
-
-        await speakReply(result.text);
-        return result.text;
-      } catch (err: any) {
-        const fallback = `மன்னிக்கவும் ராஜா, இணைப்பில் சிறிய தாமதம்: ${err?.message || "Network error"}`;
-        setLastReply(fallback);
-        return fallback;
-      } finally {
-        setIsProcessing(false);
-      }
-    },
-    [history, profile, speakReply]
-  );
-
-  // @ricky0123/vad-react with 1200ms (1.2s) Adaptive Pause Threshold + Hardware Echo Cancellation
-  const vad = useMicVAD({
-    startOnLoad: false,
-    redemptionMs: 1200,
-    minSpeechMs: 250,
-    getStream: () =>
-      navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: 1,
-        },
-      }),
-    onSpeechStart: () => {
-      speechStartTimeRef.current = Date.now();
-      if (isSpeakingRef.current) {
-        duckOrStopTTSForBargeIn();
-      }
-    },
-    onSpeechEnd: async (audio: Float32Array) => {
-      // Ignore very short accidental echo bursts while Angel is speaking
-      if (isSpeakingRef.current && Date.now() - speechStartTimeRef.current < 400) {
-        return;
-      }
-
-      try {
-        const wavBuffer = utils.encodeWAV(audio);
-        const wavBlob = new Blob([wavBuffer], { type: "audio/wav" });
-        const transcript = await sarvamSpeechToText(wavBlob, "ta-IN");
-
-        if (transcript && transcript.trim().length > 1) {
-          await processUserUtterance(transcript);
-        }
-      } catch (err) {
-        console.warn("VAD speech end processing error:", err);
-      }
-    },
-  });
-
-  const startContinuousMode = useCallback(
-    async (initialMode?: CompanionMode) => {
-      if (initialMode) {
-        setMode(initialMode);
-        modeRef.current = initialMode;
-      }
-      setContinuousLoop(true);
-      continuousLoopRef.current = true;
-      if (!vad.listening) {
-        await vad.start().catch(() => {});
-      }
-      const greetingMap: Record<CompanionMode, string> = {
-        idle: "வணக்கம் ராஜா! நான் கேட்டுட்டு இருக்கேன், பேசுங்க.",
-        tamil_riddles: "விடுகதை விளையாட்டு ஆரம்பம்! முதல் விடுகதை: ஓடாமல் ஓடும், நிற்காமல் நிற்கும் — அது என்ன?",
-        paatukku_paatu: "பாட்டுக்குப் பாட்டு ஆரம்பம்! நீங்க ஒரு தமிழ் பாட்டு பாடுங்க, நான் தொடர்றேன்.",
-        bible_quiz: "இன்றைய வேதாகம வசனம்: 'கர்த்தர் என் மேய்ப்பராயிருக்கிறார்; எனக்குக் குறைவுபடாது' (சங்கீதம் 23:1). ஒரு Bible Quiz கேட்கட்டுமா?",
-        grace_church_admin: "Grace Church Management Admin Mode தயார் ராஜா. என்ன அப்டேட் பண்ணனும்?",
+      const Ctx = window.AudioContext || (window as any).webkitAudioContext;
+      const ctx = audioCtxRef.current || new Ctx();
+      audioCtxRef.current = ctx;
+      const src = ctx.createMediaElementSource(audio);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 64;
+      src.connect(analyser);
+      analyser.connect(ctx.destination);
+      const bins = new Uint8Array(analyser.frequencyBinCount);
+      const tick = () => {
+        if (!sampleAudioRef.current) return;
+        analyser.getByteFrequencyData(bins);
+        const avg = bins.reduce((a, b) => a + b, 0) / Math.max(1, bins.length);
+        setWaveformLevel(Math.min(1, avg / 140));
+        rafRef.current = requestAnimationFrame(tick);
       };
-      const targetMode = initialMode || modeRef.current;
-      await speakReply(greetingMap[targetMode]);
+      rafRef.current = requestAnimationFrame(tick);
+    } catch {}
+
+    audio.onended = () => {
+      sampleAudioRef.current = null;
+      setSamplePlaying(false);
+      stopWaveformLoop();
+      setHudState(isListening ? "Listening (Tamil)" : "Ready");
+    };
+    audio.onerror = () => {
+      sampleAudioRef.current = null;
+      setSamplePlaying(false);
+      stopWaveformLoop();
+      setHudState("Ready");
+    };
+    audio.play().catch(() => {
+      setSamplePlaying(false);
+      setHudState("Ready");
+    });
+  }, [interruptAndBargeIn, isListening, stopWaveformLoop]);
+
+  const submitTamilQuery = useCallback(
+    async (promptTa: string) => {
+      const clean = promptTa.trim();
+      if (!clean) return;
+      setHudState("Thinking");
+      setAssistantReplyTa("");
+      try {
+        const res = await liveClientRef.current!.processTamilInstruction(clean, (partial) => {
+          setAssistantReplyTa(partial);
+        });
+        setAssistantReplyTa(res.replyTa);
+        if (res.proposal) {
+          setHudState("Awaiting Approval");
+          options?.onProposal?.(res.proposal);
+          broadcastAngelVoiceEvent({ proposal: res.proposal, hudState: "Awaiting Approval" });
+        }
+        await speakTamil(res.replyTa);
+      } catch (err: any) {
+        setAssistantReplyTa(`பிழை: ${err?.message || err}`);
+        setHudState("Ready");
+      }
     },
-    [speakReply, vad]
+    [options, speakTamil]
   );
 
-  const stopContinuousMode = useCallback(async () => {
-    setContinuousLoop(false);
-    continuousLoopRef.current = false;
-    angelVoice.stopSpeaking();
-    if (vad.listening) {
-      await vad.pause().catch(() => {});
+  // Stop Discussion -> Convert to Text directly into Main Prompt Box
+  const stopDiscussionAndFinalize = useCallback((): string => {
+    setHudState("Converting to Text");
+    try {
+      recognitionRef.current?.stop();
+    } catch {}
+    recognitionRef.current = null;
+    if (interimTimerRef.current) {
+      window.clearTimeout(interimTimerRef.current);
+      interimTimerRef.current = null;
     }
-  }, [vad]);
+    setIsListening(false);
+    stopWaveformLoop();
+
+    const finalized = (latestTranscriptRef.current || finalBufferRef.current).trim();
+    finalBufferRef.current = "";
+    latestTranscriptRef.current = "";
+    if (finalized) {
+      options?.onTranscriptFinalized?.(finalized);
+    }
+    setTimeout(() => setHudState("Ready"), 350);
+    return finalized;
+  }, [options, stopWaveformLoop]);
+
+  const startLiveMicWaveform = useCallback(async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micStreamRef.current = stream;
+      const Ctx = window.AudioContext || (window as any).webkitAudioContext;
+      const ctx = audioCtxRef.current || new Ctx();
+      audioCtxRef.current = ctx;
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 128;
+      src.connect(analyser);
+      const bins = new Uint8Array(analyser.frequencyBinCount);
+
+      let smoothLevel = 0.08;
+      const tick = () => {
+        if (!micStreamRef.current) return;
+        analyser.getByteFrequencyData(bins);
+        const avg = bins.reduce((a, b) => a + b, 0) / Math.max(1, bins.length);
+        const rawLevel = Math.min(1, avg / 75);
+        // Smoothly idle when silent (~0.08), dynamically animate when speaking
+        const target = rawLevel > 0.08 ? rawLevel : 0.08;
+        smoothLevel += (target - smoothLevel) * 0.28;
+        setWaveformLevel(smoothLevel);
+        micRafRef.current = requestAnimationFrame(tick);
+      };
+      micRafRef.current = requestAnimationFrame(tick);
+    } catch {
+      // Fall back to gentle idle level if analyser unavailable
+      setWaveformLevel(0.12);
+    }
+  }, []);
+
+  const toggleTamilListening = useCallback(() => {
+    if (isListening) {
+      return stopDiscussionAndFinalize();
+    }
+
+    const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
+    if (!SpeechRec) {
+      setAssistantReplyTa("உலாவியில் நேரடி SpeechRecognition ஆதரவு இல்லை; Main Prompt Box-ல் தமிழில் தட்டச்சு செய்யவும்.");
+      return "";
+    }
+
+    interruptAndBargeIn();
+    liveClientRef.current?.connectGeminiLiveWebSocket();
+    finalBufferRef.current = "";
+    latestTranscriptRef.current = "";
+    setLiveTranscript("");
+
+    const rec = new SpeechRec();
+    rec.lang = "ta-IN";
+    rec.interimResults = true;
+    rec.continuous = true;
+
+    rec.onstart = () => {
+      setIsListening(true);
+      setHudState("Listening (Tamil)");
+      startLiveMicWaveform();
+    };
+
+    rec.onresult = (event: any) => {
+      // Instant barge-in if audio was playing when user speaks
+      if (sampleAudioRef.current) {
+        interruptAndBargeIn();
+      }
+
+      let interim = "";
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const chunk = String(event.results[i][0]?.transcript || "").trim();
+        if (!chunk) continue;
+        if (event.results[i].isFinal) {
+          const cur = finalBufferRef.current.trim();
+          if (!cur) {
+            finalBufferRef.current = chunk;
+          } else if (!cur.endsWith(chunk)) {
+            finalBufferRef.current = `${cur} ${chunk}`.trim();
+          }
+        } else {
+          interim = `${interim} ${chunk}`.trim();
+        }
+      }
+
+      // Debounce/coalesce rapid interim updates (~45ms) so Tamil Unicode never flickers or drops
+      const combined = `${finalBufferRef.current} ${interim}`.trim();
+      latestTranscriptRef.current = combined;
+      if (interimTimerRef.current) window.clearTimeout(interimTimerRef.current);
+      interimTimerRef.current = window.setTimeout(() => {
+        setLiveTranscript(combined);
+      }, 45);
+    };
+
+    rec.onerror = () => {
+      // Keep session resilient unless fatal
+    };
+
+    rec.onend = () => {
+      // Keep discussion alive until Stop Discussion unless already stopped
+      if (recognitionRef.current === rec) {
+        try {
+          rec.start();
+        } catch {
+          setIsListening(false);
+          stopWaveformLoop();
+          setHudState("Ready");
+        }
+      }
+    };
+
+    recognitionRef.current = rec;
+    rec.start();
+    return "";
+  }, [interruptAndBargeIn, isListening, startLiveMicWaveform, stopDiscussionAndFinalize, stopWaveformLoop]);
+
+  useEffect(() => {
+    const onGlobalControl = (e: any) => {
+      const action = e?.detail?.action;
+      if (action === "toggle_mute") {
+        setIsMuted((prev) => {
+          const next = !prev;
+          localStorage.setItem("angel_voice_muted", next.toString());
+          angelVoice.setMuted(next);
+          return next;
+        });
+      } else if (action === "barge_in") {
+        interruptAndBargeIn();
+      } else if (action === "play_sample") {
+        playVoiceSample();
+      }
+    };
+    window.addEventListener("angel-voice-control", onGlobalControl);
+    return () => {
+      window.removeEventListener("angel-voice-control", onGlobalControl);
+      try {
+        recognitionRef.current?.stop();
+      } catch {}
+      liveClientRef.current?.disconnectLiveSocket();
+      stopWaveformLoop();
+    };
+  }, [interruptAndBargeIn, playVoiceSample, stopWaveformLoop]);
+
+  const toggleMute = useCallback(() => {
+    setIsMuted((prev) => {
+      const next = !prev;
+      localStorage.setItem("angel_voice_muted", next.toString());
+      angelVoice.setMuted(next);
+      return next;
+    });
+  }, []);
 
   return {
-    mode,
-    setMode,
-    continuousLoop,
-    listening: vad.listening,
-    vadLoading: vad.loading,
-    vadError: vad.errored,
-    userSpeaking: vad.userSpeaking,
-    isSpeaking,
-    isProcessing,
-    lastTranscript,
-    lastReply,
-    history,
-    startVoice: vad.start,
-    pauseVoice: vad.pause,
-    toggleVoice: vad.toggle,
-    startContinuousMode,
-    stopContinuousMode,
-    processUserUtterance,
-    speakReply,
+    hudState,
+    setHudState,
+    isListening,
+    isMuted,
+    liveTranscript,
+    setLiveTranscript,
+    assistantReplyTa,
+    waveformLevel,
+    samplePlaying,
+    liveStatus,
+    googleLiveEnabled,
+    setGoogleLiveEnabled: (enabled: boolean) => {
+      setGoogleLiveEnabledState(enabled);
+      setGoogleLiveModeEnabled(enabled);
+      if (!enabled) liveClientRef.current?.disconnectLiveSocket();
+    },
+    hasLiveApiKey: liveClientRef.current.hasLiveApiKey(),
+    toggleTamilListening,
+    stopDiscussionAndFinalize,
+    toggleMute,
+    interruptAndBargeIn,
+    playVoiceSample,
+    submitTamilQuery,
+    // Backwards-compatible aliases for ArcadeTab & PetAvatarWindow
+    speakReply: speakTamil,
+    lastReply: assistantReplyTa,
+    startContinuousMode: (_onResult?: any) => {
+      if (!isListening) toggleTamilListening();
+    },
+    stopContinuousMode: () => {
+      if (isListening) stopDiscussionAndFinalize();
+    },
+    processUserUtterance: submitTamilQuery,
+    toggleVoice: toggleTamilListening,
+    isSpeaking: hudState === "Speaking",
+    listening: isListening,
+    isProcessing: hudState === "Thinking",
+    continuousLoop: isListening,
+    mode:
+      hudState === "Speaking"
+        ? "speaking"
+        : hudState === "Listening (Tamil)"
+        ? "listening"
+        : hudState === "Thinking"
+        ? "thinking"
+        : "idle",
   };
 }

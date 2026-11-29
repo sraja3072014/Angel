@@ -540,9 +540,10 @@ export function HoloEarthStage({ speaking, listening, theme: propTheme }: HoloEa
     const stars = new THREE.Points(starGeo, starMat);
     scene.add(stars);
 
-    // Dynamic Scale & Config
-    let targetScale = parseFloat(localStorage.getItem("angel_earth_scale") || "1.0");
-    if (isNaN(targetScale) || targetScale < 0.5) targetScale = 1.0;
+    // Dynamic Scale & Config (10% - 100%, compact default 0.62)
+    let targetScale = parseFloat(localStorage.getItem("angel_earth_scale") || "0.62");
+    if (isNaN(targetScale) || targetScale < 0.1) targetScale = 0.62;
+    if (targetScale > 1.0) targetScale = 1.0;
     let weatherFxEnabled = localStorage.getItem("angel_earth_weather_fx") !== "false";
 
     const onEarthConfig = (e: any) => {

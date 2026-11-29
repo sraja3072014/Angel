@@ -79,7 +79,7 @@ export function GeminiSidebar({
     <aside
       className={`h-full flex flex-col justify-between transition-all duration-300 select-none z-20 ${
         collapsed ? "w-16" : "w-64"
-      } bg-slate-950/60 backdrop-blur-2xl border-r border-white/10 text-white`}
+      } bg-[#030508]/75 backdrop-blur-2xl border-r border-white/10 text-white`}
     >
       {/* Top Header & New Chat */}
       <div className="p-3 flex flex-col gap-3">

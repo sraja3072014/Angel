@@ -58,7 +58,7 @@ function loadSavedReminders(): SmartReminderEntry[] {
   }
 }
 
-async function fetchLiveWeatherSafe(): Promise<{
+async function fetchLiveWeatherSafe(locationQuery = "Koduvai,Tamil+Nadu"): Promise<{
   location: string;
   temperatureC: string;
   condition: string;
@@ -69,7 +69,7 @@ async function fetchLiveWeatherSafe(): Promise<{
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), 3500);
   try {
-    const res = await fetch("https://wttr.in/?format=j1", { signal: controller.signal });
+    const res = await fetch(`https://wttr.in/${encodeURIComponent(locationQuery)}?format=j1`, { signal: controller.signal });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
     const data = await res.json();
     const cur = data?.current_condition?.[0];
@@ -226,9 +226,54 @@ export function CustomMiniApp() {
   };
 }
 
+const TAMIL_RIDDLES: Array<{ q: string; clue: string; a: string }> = [
+  {
+    q: "வெள்ளை வயலில் கருப்பு விதை; கைகளால் விதைத்து கண்களால் அறுவடை செய்வது எது?",
+    clue: "குறிப்பு: இது நீங்கள் தினமும் படிக்கும் ஒன்று!",
+    a: "புத்தகம் / எழுத்துக்கள் (Book / Written words).",
+  },
+  {
+    q: "கால்கள் இல்லை ஆனால் ஓடும்; வாய் இல்லை ஆனால் சத்தம் போடும். நான் யார்?",
+    clue: "குறிப்பு: இயற்கையில் எப்போதும் ஓடிக்கொண்டிருக்கும்!",
+    a: "ஆறு / நதி (River).",
+  },
+  {
+    q: "நான் பேச மாட்டேன், ஆனால் நீ பேசுவதைத் திருப்பிச் சொல்வேன். நான் யார்?",
+    clue: "குறிப்பு: மலைப் பகுதிகளில் தெளிவாகக் கேட்கும்!",
+    a: "எதிரொலி (Echo).",
+  },
+  {
+    q: "அடிமேல் அடி வாங்கியும் அழாமல் சிரிப்பது எது?",
+    clue: "குறிப்பு: இசைக் கருவி!",
+    a: "மத்தளம் / மேளம் (Drum).",
+  },
+];
+
+let lastRiddleIndex = -1;
+
 export async function executeActionIntent(prompt: string): Promise<ActionExecutionResult> {
   const trimmed = prompt.trim();
   const lower = trimmed.toLowerCase();
+
+  // 0. Real Tamil Riddles (விடுகதை)
+  if (/விடுகதை|\briddle\b/i.test(trimmed)) {
+    lastRiddleIndex = (lastRiddleIndex + 1) % TAMIL_RIDDLES.length;
+    const item = TAMIL_RIDDLES[lastRiddleIndex];
+    return {
+      handled: true,
+      actionLabel: "தமிழ் விடுகதை (Tamil Riddle)",
+      replyText: `இதோ ஒரு தமிழ் விடுகதை:\n\n"${item.q}"\n${item.clue}\n\nவிடை தெரியுமா? "விடை சொல்" என்று கேட்டால் பதில் சொல்கிறேன்!`,
+    };
+  }
+
+  if (lastRiddleIndex >= 0 && /விடை சொல்|பதில் சொல்|reveal answer|riddle answer/i.test(trimmed)) {
+    const item = TAMIL_RIDDLES[lastRiddleIndex];
+    return {
+      handled: true,
+      actionLabel: "விடுகதை விடை",
+      replyText: `விடுகதையின் விடை: ${item.a}`,
+    };
+  }
 
   // 1. Weather + Today's Reminders Live Briefing Trigger
   const isWeatherOrReminder =
