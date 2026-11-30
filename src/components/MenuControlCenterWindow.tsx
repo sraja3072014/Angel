@@ -33,8 +33,6 @@ import {
   ExternalLink,
   Volume2,
   Cloud,
-  Server,
-  Cpu,
   Globe,
   Sparkles,
   HardDrive,
@@ -87,6 +85,7 @@ import {
   testDiscordBridge,
 } from "../services/cloudBrain";
 import { ModelRoutingAuditPanel } from "./ModelRoutingAuditPanel";
+import { AngelProviderCardsPanel } from "./AngelProviderCardsPanel";
 import {
   loadMorningYoutubeRoutine,
   MorningYoutubeRoutineConfig,
@@ -98,9 +97,13 @@ import {
   angelVoice,
   loadAngelVoiceConfig,
   saveAngelVoiceConfig,
+  previewVoiceGender,
 } from "../services/voiceEngine";
 import {
   GoogleLiveStatus,
+  GEMINI_LIVE_MODELS,
+  getGeminiLiveModel,
+  setGeminiLiveModel,
   isGoogleLiveModeEnabled,
   setGoogleLiveModeEnabled,
   resolveExistingGeminiApiKey,
@@ -442,6 +445,7 @@ export function MenuControlCenterWindow({
   const [discoveringGeminiModels, setDiscoveringGeminiModels] = useState<boolean>(false);
   const [isPrewarmingVoice, setIsPrewarmingVoice] = useState<boolean>(false);
   const [googleLiveEnabled, setGoogleLiveEnabled] = useState<boolean>(() => isGoogleLiveModeEnabled());
+  const [geminiLiveModel, setGeminiLiveModelState] = useState<string>(() => getGeminiLiveModel());
   const [googleLiveStatus, setGoogleLiveStatus] = useState<GoogleLiveStatus>("Fallback / Ready");
 
   useEffect(() => {
@@ -2113,7 +2117,7 @@ export function MenuControlCenterWindow({
                         <thead className="bg-black/30 text-[10px] uppercase tracking-wider text-slate-400 border-b border-white/10">
                           <tr>
                             <th className="px-3.5 py-2">Provider</th>
-                            <th className="px-3.5 py-2">Default Model</th>
+                            <th className="px-3.5 py-2">Auto / Live Model</th>
                             <th className="px-3.5 py-2">Status</th>
                             <th className="px-3.5 py-2 text-right">Select</th>
                           </tr>
@@ -2135,7 +2139,11 @@ export function MenuControlCenterWindow({
                                   <td className="px-3.5 py-2.5 font-bold flex items-center gap-2">
                                     <span>{p.name}</span>
                                   </td>
-                                  <td className="px-3.5 py-2.5 font-mono text-[11px] text-cyan-200">{p.defaultModel}</td>
+                                  <td className="px-3.5 py-2.5 font-mono text-[11px] text-cyan-200">
+                                    {(!p.defaultModel || p.defaultModel === "Auto")
+                                      ? "Auto (Smart Failover)"
+                                      : p.defaultModel}
+                                  </td>
                                   <td className="px-3.5 py-2.5">
                                     <span
                                       className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold border ${
@@ -2188,22 +2196,31 @@ export function MenuControlCenterWindow({
                         Reuses your existing Gemini API key ({resolveExistingGeminiApiKey() ? "Key Detected" : "Add Gemini Key below"}) for low-latency Tamil voice &amp; Barge-in.
                       </p>
                     </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = !googleLiveEnabled;
-                        setGoogleLiveEnabled(next);
-                        setGoogleLiveModeEnabled(next);
-                        showToast(next ? "Google Live API Voice Mode Enabled" : "Switched to Standard AI Brain Mode");
-                      }}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
-                        googleLiveEnabled
-                          ? "bg-emerald-500/20 border-emerald-400 text-emerald-200"
-                          : "bg-black/40 border-white/10 text-slate-300"
-                      }`}
-                    >
-                      {googleLiveEnabled ? "Google Live API: ON" : "Standard Mode"}
-                    </button>
+                    <div className="flex items-center gap-2 shrink-0">
+                      <button
+                        type="button"
+                        onClick={() => setActiveTab("avatar_voice")}
+                        className="px-2.5 py-1.5 rounded-xl text-[11px] font-semibold border border-cyan-400/30 bg-cyan-500/10 hover:bg-cyan-500/20 text-cyan-200 transition"
+                      >
+                        Avatar &amp; Voice →
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          const next = !googleLiveEnabled;
+                          setGoogleLiveEnabled(next);
+                          setGoogleLiveModeEnabled(next);
+                          showToast(next ? "Google Live API Voice Mode Enabled" : "Switched to Standard AI Brain Mode");
+                        }}
+                        className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                          googleLiveEnabled
+                            ? "bg-emerald-500/20 border-emerald-400 text-emerald-200"
+                            : "bg-black/40 border-white/10 text-slate-300"
+                        }`}
+                      >
+                        {googleLiveEnabled ? "Google Live API: ON" : "Standard Mode"}
+                      </button>
+                    </div>
                   </div>
 
                   {/* TABLE 2: OFFLINE & LOCAL ENGINE */}
@@ -2275,64 +2292,7 @@ export function MenuControlCenterWindow({
                     </div>
                   </div>
 
-                  {/* SELECTED PROVIDER CONFIG PANE */}
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-3 hidden">
-                    {providers.map((p) => {
-                      const isSelected = activeProviderId === p.id;
-                      return (
-                        <div
-                          key={p.id}
-                          onClick={() => handleSelectProvider(p.id)}
-                          className={`p-3.5 rounded-2xl border cursor-pointer transition-all duration-200 relative flex items-start justify-between gap-3 ${
-                            isSelected
-                              ? "bg-cyan-950/30 border-cyan-400 shadow-[0_0_20px_rgba(34,211,238,0.2)]"
-                              : "bg-slate-900/40 border-white/10 hover:border-white/20 hover:bg-white/[0.04]"
-                          }`}
-                        >
-                          <div className="flex items-start gap-3">
-                            <div className="w-8 h-8 rounded-xl bg-white/5 border border-white/10 flex items-center justify-center shrink-0 mt-0.5">
-                              {p.id === "auto" && <Zap size={16} className="text-amber-400" />}
-                              {p.id === "gemini" && <Brain size={16} className="text-cyan-400" />}
-                              {p.id === "groq" && <Zap size={16} className="text-orange-400" />}
-                              {p.id === "openai" && <Sparkles size={16} className="text-emerald-400" />}
-                              {p.id === "deepseek" && <Cpu size={16} className="text-blue-400" />}
-                              {p.id === "anthropic" && <Sparkles size={16} className="text-indigo-400" />}
-                              {p.id === "github" && <GitMerge size={16} className="text-purple-400" />}
-                              {p.id === "freellmapi" && <Server size={16} className="text-teal-400" />}
-                              {p.id === "openrouter" && <Globe size={16} className="text-sky-400" />}
-                              {p.id === "ollama" && <HardDrive size={16} className="text-emerald-400" />}
-                              {p.id === "local_lmstudio" && <Server size={16} className="text-sky-400" />}
-                            </div>
-                            <div className="space-y-0.5 pr-2">
-                              <div className="font-bold text-white text-xs flex items-center gap-1.5 flex-wrap">
-                                <span>{p.name}</span>
-                                {isProviderConfigured(p) && (
-                                  <span className="px-2 py-0.5 rounded-full text-[10px] font-mono font-bold bg-emerald-500/20 text-emerald-300 border border-emerald-400/40 flex items-center gap-1 shadow-sm">
-                                    <span>Configured</span>
-                                    <Check size={10} strokeWidth={3} />
-                                  </span>
-                                )}
-                              </div>
-                              <div className="text-[11px] text-slate-400 leading-snug line-clamp-2">
-                                {p.description}
-                              </div>
-                            </div>
-                          </div>
 
-                          {/* Top-Right Cyan Checkmark Indicator */}
-                          <div className="shrink-0 mt-0.5">
-                            {isSelected ? (
-                              <div className="w-5 h-5 rounded-full bg-cyan-400 text-slate-950 flex items-center justify-center font-bold shadow-md shadow-cyan-400/40">
-                                <Check size={12} strokeWidth={3} />
-                              </div>
-                            ) : (
-                              <div className="w-5 h-5 rounded-full border border-white/20 shrink-0" />
-                            )}
-                          </div>
-                        </div>
-                      );
-                    })}
-                  </div>
 
                   {/* 2. DYNAMIC [PROVIDER] CONFIGURATION SECTION (ABOVE Model Dropdown) */}
                   <div className="p-5 rounded-2xl bg-slate-950/80 border border-cyan-400/30 backdrop-blur-xl space-y-4 shadow-xl">
@@ -2772,6 +2732,8 @@ export function MenuControlCenterWindow({
                       />
                     </div>
                   </div>
+
+                  <AngelProviderCardsPanel />
 
                   <ModelRoutingAuditPanel brain={cloudBrain} showRouting={true} showAuditLog={true} />
 
@@ -3940,27 +3902,92 @@ export function MenuControlCenterWindow({
                   </div>
                 </div>
 
-                {/* Voice Gender & Offline Voice Pack Caching */}
-                <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-3">
+                {/* Dedicated Gemini Live Voice & Voice Gender Section */}
+                <div className="p-4 rounded-xl bg-white/5 border border-cyan-400/25 space-y-3">
                   <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
                     <div>
                       <div className="text-xs font-semibold text-white flex items-center gap-2">
-                        <Sparkles size={15} className="text-cyan-400" />
-                        <span>Voice Gender & Offline Disk Cache Prewarmer</span>
+                        <Radio size={15} className="text-emerald-400" />
+                        <span>Gemini Live Voice &amp; Voice Gender</span>
+                        <span className="px-2 py-0.5 rounded text-[9px] font-mono font-bold bg-cyan-500/20 text-cyan-200">
+                          {googleLiveStatus}
+                        </span>
                       </div>
                       <div className="text-[11px] text-slate-400 mt-0.5">
-                        Select synthesis persona & prewarm instant &lt;15ms voice cache in %APPDATA%\AngelAI\voice_cache
+                        Configure Gemini Live real-time Tamil audio ({resolveExistingGeminiApiKey() ? "Key Active" : "Needs Gemini Key"}) &amp; choose Male/Female voice persona
                       </div>
                     </div>
                     <button
                       type="button"
-                      onClick={handlePrewarmVoiceCache}
-                      disabled={isPrewarmingVoice}
-                      className="px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500/20 to-teal-500/20 hover:from-cyan-500/30 hover:to-teal-500/30 border border-cyan-400/40 text-cyan-200 text-xs font-bold flex items-center gap-2 transition disabled:opacity-50 shrink-0 shadow-sm"
+                      onClick={() => {
+                        const next = !googleLiveEnabled;
+                        setGoogleLiveEnabled(next);
+                        setGoogleLiveModeEnabled(next);
+                        showToast(next ? "Gemini Live Voice Enabled" : "Gemini Live Voice Paused");
+                      }}
+                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition shrink-0 ${
+                        googleLiveEnabled
+                          ? "bg-emerald-500/20 border-emerald-400 text-emerald-200"
+                          : "bg-black/40 border-white/15 text-slate-300"
+                      }`}
                     >
-                      <DownloadCloud size={14} className={isPrewarmingVoice ? "animate-bounce text-cyan-400" : "text-cyan-400"} />
-                      <span>{isPrewarmingVoice ? "Prewarming Cache..." : "Download & Cache Offline Voice Pack"}</span>
+                      {googleLiveEnabled ? "Gemini Live: ON" : "Gemini Live: OFF"}
                     </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+                    <div>
+                      <label className="text-[11px] text-slate-400 block mb-1">Gemini Live Model</label>
+                      <select
+                        value={geminiLiveModel}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setGeminiLiveModelState(val);
+                          setGeminiLiveModel(val);
+                          showToast(`Gemini Live Model -> ${val}`);
+                        }}
+                        className="w-full px-3 py-2 rounded-xl bg-black/50 border border-white/15 text-xs text-white focus:outline-none focus:border-cyan-400"
+                      >
+                        {GEMINI_LIVE_MODELS.map((m) => (
+                          <option key={m.id} value={m.id} className="bg-slate-950 text-white">
+                            {m.label}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+
+                    <div className="flex items-end gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVoiceConfig((prev) => ({
+                            ...prev,
+                            voiceGender: "female",
+                            voicePersona: "ta-IN-PallaviNeural",
+                          }));
+                          previewVoiceGender("female").catch(() => {});
+                        }}
+                        className="flex-1 py-2 px-3 rounded-xl bg-pink-500/15 hover:bg-pink-500/25 border border-pink-400/40 text-pink-200 text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                      >
+                        <Play size={13} />
+                        <span>Test Female Voice</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setVoiceConfig((prev) => ({
+                            ...prev,
+                            voiceGender: "male",
+                            voicePersona: "ta-IN-ValluvarNeural",
+                          }));
+                          previewVoiceGender("male").catch(() => {});
+                        }}
+                        className="flex-1 py-2 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-xs font-bold flex items-center justify-center gap-1.5 transition"
+                      >
+                        <Play size={13} />
+                        <span>Test Male Voice</span>
+                      </button>
+                    </div>
                   </div>
 
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
@@ -3981,13 +4008,13 @@ export function MenuControlCenterWindow({
                     >
                       <div>
                         <div className="text-xs font-bold flex items-center gap-2">
-                          <span>Female Voice Persona</span>
+                          <span>Female Voice</span>
                           <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-pink-500/20 text-pink-300">
                             Pallavi / Neerja
                           </span>
                         </div>
                         <p className="text-[10px] text-slate-400 mt-0.5">
-                          High-fidelity natural female speech (Tamil & Indian English)
+                          Natural female speech (Tamil &amp; Indian English) with safe Web Speech fallback
                         </p>
                       </div>
                       {(voiceConfig.voiceGender || "female") === "female" && (
@@ -4012,18 +4039,33 @@ export function MenuControlCenterWindow({
                     >
                       <div>
                         <div className="text-xs font-bold flex items-center gap-2">
-                          <span>Male Voice Persona</span>
+                          <span>Male Voice</span>
                           <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-emerald-500/20 text-emerald-300">
-                            Valluvar / Guy
+                            Valluvar / Prabhat
                           </span>
                         </div>
                         <p className="text-[10px] text-slate-400 mt-0.5">
-                          Deep & authoritative classical male speech
+                          Deep &amp; clear male speech (Tamil &amp; Indian English) with safe Web Speech fallback
                         </p>
                       </div>
                       {voiceConfig.voiceGender === "male" && (
                         <Check size={16} className="text-cyan-400 shrink-0 ml-2" />
                       )}
+                    </button>
+                  </div>
+
+                  <div className="flex items-center justify-between pt-2 border-t border-white/10">
+                    <span className="text-[11px] text-slate-400">
+                      Offline Voice Pack Cache (%APPDATA%\AngelAI\voice_cache)
+                    </span>
+                    <button
+                      type="button"
+                      onClick={handlePrewarmVoiceCache}
+                      disabled={isPrewarmingVoice}
+                      className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500/20 to-teal-500/20 hover:from-cyan-500/30 hover:to-teal-500/30 border border-cyan-400/40 text-cyan-200 text-[11px] font-bold flex items-center gap-1.5 transition disabled:opacity-50 shrink-0"
+                    >
+                      <DownloadCloud size={13} className={isPrewarmingVoice ? "animate-bounce text-cyan-400" : "text-cyan-400"} />
+                      <span>{isPrewarmingVoice ? "Prewarming Cache..." : "Prewarm Offline Voice Cache"}</span>
                     </button>
                   </div>
                 </div>

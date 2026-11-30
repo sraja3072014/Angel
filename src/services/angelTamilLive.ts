@@ -3,6 +3,25 @@ import { CloudBrainService, extractKeysList, loadAIProviders, loadAngelConfig } 
 
 export type GoogleLiveStatus = "Live Connected" | "Connecting" | "Fallback / Ready";
 
+export const GEMINI_LIVE_MODELS = [
+  { id: "gemini-live-2.5-flash-native-audio", label: "Gemini Live 2.5 Flash (Native Audio)" },
+  { id: "gemini-3.8-live", label: "Gemini 3.8 Live (Real-Time Voice)" },
+  { id: "gemini-2.5-flash-preview-native-audio-dialog", label: "Gemini 2.5 Flash Native Dialog" },
+  { id: "gemini-2.0-flash-exp", label: "Gemini 2.0 Flash Live (Legacy)" },
+] as const;
+
+const GEMINI_LIVE_MODEL_KEY = "angel_gemini_live_model";
+
+export function getGeminiLiveModel(): string {
+  return localStorage.getItem(GEMINI_LIVE_MODEL_KEY) || "gemini-live-2.5-flash-native-audio";
+}
+
+export function setGeminiLiveModel(model: string): void {
+  const clean = model.trim() || "gemini-live-2.5-flash-native-audio";
+  localStorage.setItem(GEMINI_LIVE_MODEL_KEY, clean);
+  window.dispatchEvent(new CustomEvent("angel-google-live-status", { detail: { model: clean } }));
+}
+
 export function isGoogleLiveModeEnabled(): boolean {
   return localStorage.getItem("angel_google_live_enabled") !== "false";
 }
@@ -208,7 +227,7 @@ export class AngelTamilLiveClient {
         ws.send(
           JSON.stringify({
             setup: {
-              model: "models/gemini-2.0-flash-exp",
+              model: `models/${getGeminiLiveModel()}`,
               generationConfig: { responseModalities: ["AUDIO", "TEXT"] },
               systemInstruction: { parts: [{ text: buildTamilSystemPrompt(brain) }] },
             },

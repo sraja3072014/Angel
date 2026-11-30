@@ -72,6 +72,9 @@ export class AngelVoiceEngine {
 
   private speechRecognition: any = null;
   private currentSpeechSessionId = 0;
+  private lastSpokenHash = "";
+  private lastSpokenAt = 0;
+  private completedTurnIds = new Set<string>();
 
   private onWakeDetected?: () => void;
   private onCommandRecognized: (text: string) => void;
@@ -368,11 +371,21 @@ export class AngelVoiceEngine {
   /**
    * Neural Speech Synthesis (Tamil & English Dual-Route)
    */
-  public async speakText(text: string, onStart?: () => void, onEnd?: () => void): Promise<void> {
-    return this.speak(text, onStart, onEnd);
+  public async speakText(
+    text: string,
+    onStart?: () => void,
+    onEnd?: () => void,
+    options?: { turnId?: string; isFirstSentence?: boolean; force?: boolean }
+  ): Promise<void> {
+    return this.speak(text, onStart, onEnd, options);
   }
 
-  public async speak(text: string, onStart?: () => void, onEnd?: () => void) {
+  public async speak(
+    text: string,
+    onStart?: () => void,
+    onEnd?: () => void,
+    options?: { turnId?: string; isFirstSentence?: boolean; force?: boolean }
+  ) {
     if (this.isMuted || localStorage.getItem("angel_voice_muted") === "true") {
       this.stopSpeaking();
       onEnd?.();
@@ -389,6 +402,30 @@ export class AngelVoiceEngine {
       onEnd?.();
       this.resumeListeningIfActive();
       return;
+    }
+
+    if (!options?.force) {
+      if (options?.turnId) {
+        if (this.completedTurnIds.has(options.turnId)) {
+          onEnd?.();
+          return;
+        }
+        if (!options.isFirstSentence) {
+          this.completedTurnIds.add(options.turnId);
+          if (this.completedTurnIds.size > 40) {
+            const firstKey = this.completedTurnIds.values().next().value;
+            if (firstKey) this.completedTurnIds.delete(firstKey);
+          }
+        }
+      }
+      const normHash = cleanText.toLowerCase().replace(/\s+/g, " ").slice(0, 180);
+      const now = Date.now();
+      if (normHash === this.lastSpokenHash && now - this.lastSpokenAt < 5000) {
+        onEnd?.();
+        return;
+      }
+      this.lastSpokenHash = normHash;
+      this.lastSpokenAt = now;
     }
 
     this.currentSpeechSessionId++;
@@ -847,6 +884,26 @@ export class AngelVoiceEngine {
 }
 
 export const angelVoice = new AngelVoiceEngine();
+
+export async function previewVoiceGender(
+  gender: "female" | "male",
+  onStart?: () => void,
+  onEnd?: () => void
+): Promise<void> {
+  const current = loadAngelVoiceConfig();
+  const nextPersona = gender === "male" ? "ta-IN-ValluvarNeural" : "ta-IN-PallaviNeural";
+  const updated: AngelVoiceConfig = {
+    ...current,
+    voiceGender: gender,
+    voicePersona: nextPersona,
+  };
+  saveAngelVoiceConfig(updated);
+  const sample =
+    gender === "male"
+      ? "வணக்கம் ராஜா, இது ஏஞ்சல் AI ஆண் குரல் மாதிரி."
+      : "வணக்கம் ராஜா, இது ஏஞ்சல் AI பெண் குரல் மாதிரி.";
+  await angelVoice.speak(sample, onStart, onEnd, { force: true });
+}
 
 export async function speakText(text: string, onStart?: () => void, onEnd?: () => void): Promise<void> {
   emit("angel-speech-start", { text }).catch(() => {});

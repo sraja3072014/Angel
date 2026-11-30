@@ -26,25 +26,30 @@ const STORAGE_BUILDS_KEY = "angel_workshop_builds";
 export function detectPhysicalBuildPrompt(prompt: string): boolean {
   const p = prompt.toLowerCase().trim();
 
-  // Explicit software / UI exemptions
+  // Explicit 3D / Workshop commands always win
   if (
-    /landing page|website|web app|frontend|react component|portfolio|html|css|tailwind|api route|backend|database|dashboard|login page/i.test(
-      p
-    )
-  ) {
-    return false;
-  }
-
-  // Explicit 3D commands
-  if (
-    /3d workshop|open workshop|in 3d|model in 3d|3d print|render in 3d|explode model|3d model|3d-யில்|முப்பரிமாணம்/i.test(
+    /3d\s*(workshop|model|print|render|studio|view|assembly|mesh|object)|open\s*(3d\s*)?workshop|in\s+3d|model\s+in\s+3d|explode\s+model|3d-யில்|முப்பரிமாணம்/i.test(
       p
     )
   ) {
     return true;
   }
 
-  // Physical object design/build triggers
+  // Explicit software, troubleshooting, media, or informational exemptions
+  if (
+    /landing page|website|web app|frontend|react component|portfolio|html|css|tailwind|api route|backend|database|dashboard|login page|\b(app|code|script|file|folder|terminal|powershell|error|bug|fix|debug|check|status|ram|cpu|disk|youtube|video|song|music|card|button|modal|report|audit)\b/i.test(
+      p
+    )
+  ) {
+    return false;
+  }
+
+  // Ignore conversational questions ("what is a watch", "how does an engine work")
+  if (/^(what|why|how|when|where|who|explain|tell me|can you explain)\b/i.test(p) && !/\b(build|design|assemble|model)\b/i.test(p)) {
+    return false;
+  }
+
+  // Physical object design/build triggers (word-boundary matched to avoid substring false positives)
   const physicalKeywords = [
     "watch",
     "engine",
@@ -57,9 +62,7 @@ export function detectPhysicalBuildPrompt(prompt: string): boolean {
     "turbine",
     "wind turbine",
     "gearbox",
-    "pc",
     "gaming pc",
-    "computer",
     "lamp",
     "desk lamp",
     "speaker",
@@ -92,23 +95,13 @@ export function detectPhysicalBuildPrompt(prompt: string): boolean {
     "mechanical",
   ];
 
-  const buildVerbs = [
-    "build",
-    "make",
-    "design",
-    "create",
-    "construct",
-    "model",
-    "generate",
-    "craft",
-    "உருவாக்கு",
-    "வடிவமை",
-  ];
+  const enVerbRe = /\b(build|make|design|create|construct|assemble|model|generate|craft)\b/i;
+  const taVerbRe = /உருவாக்கு|வடிவமை|செய்/;
+  const hasVerb = enVerbRe.test(p) || taVerbRe.test(prompt);
+  if (!hasVerb) return false;
 
-  const hasVerb = buildVerbs.some((v) => p.includes(v));
-  const hasNoun = physicalKeywords.some((n) => p.includes(n));
-
-  return hasVerb && hasNoun;
+  const hasNoun = physicalKeywords.some((kw) => new RegExp(`\\b${kw.replace(/\s+/g, "\\s+")}\\b`, "i").test(p));
+  return hasNoun;
 }
 
 /**

@@ -1368,6 +1368,7 @@ export interface GeminiAskOptions {
   onChunk?: (partialText: string) => void;
   onFirstSentence?: (firstSentence: string) => void;
   skipCache?: boolean;
+  systemInstructionOverride?: string;
 }
 
 export const DEFAULT_SYSTEM_INSTRUCTION = `You are Angel, an ultra-fast sovereign Windows 11 desktop AI companion built for Raja.
@@ -2134,7 +2135,10 @@ Never use destructive commands (rm, del, format).`;
     const activeModel = localStorage.getItem("angel_primary_model") || "Auto";
     const autoFailover = localStorage.getItem("angel_ai_failover") !== "false";
     const temperature = parseFloat(localStorage.getItem("angel_brain_temperature") || "0.7");
-    const baseSystemInstruction = localStorage.getItem("angel_custom_system_prompt") || DEFAULT_SYSTEM_INSTRUCTION;
+    const baseSystemInstruction =
+      options?.systemInstructionOverride?.trim() ||
+      localStorage.getItem("angel_custom_system_prompt") ||
+      DEFAULT_SYSTEM_INSTRUCTION;
     const localTimestamp = new Date().toString();
     const withClock = `${baseSystemInstruction}\n\nCURRENT LOCAL SYSTEM DATE & TIME: ${localTimestamp}`;
     const hasTamilScript = /[\u0B80-\u0BFF]/.test(userPrompt);
@@ -2231,7 +2235,10 @@ Never use destructive commands (rm, del, format).`;
     };
 
     const executionList: AIProviderConfig[] = [];
-    if (screenImageBase64) {
+    const allowOfflineToOnlineFallback = localStorage.getItem("angel_offline_online_failover") === "true";
+    const isExplicitOffline = targetProvider.category === "local";
+
+    if (screenImageBase64 && !isExplicitOffline) {
       // Prioritize vision-capable providers (Gemini / Antigravity / OpenAI) when screen image is attached
       const visionOrder = ["gemini", "antigravity", "openai"];
       for (const vid of visionOrder) {
@@ -2248,14 +2255,35 @@ Never use destructive commands (rm, del, format).`;
           executionList.push(found);
         }
       }
-    } else {
+    } else if (executionList.length === 0) {
       if (targetProvider.category === "cloud" && !isConfigured(targetProvider)) {
         throw new Error(
           `${targetProvider.name} (Online Brain) requires an API key. Add your key in Menu -> AI Brain or switch to Auto / Offline Engine.`
         );
       }
       executionList.push(targetProvider);
-      if (autoFailover) {
+      if (isExplicitOffline) {
+        // Stay strictly within Offline / Local engines unless user explicitly enabled online failover
+        const localFallbacks = ["ollama", "freellmapi", "local_lmstudio"];
+        for (const pid of localFallbacks) {
+          if (pid !== targetProvider.id) {
+            const found = providers.find((p) => p.id === pid);
+            if (found && isConfigured(found)) {
+              executionList.push(found);
+            }
+          }
+        }
+        if (allowOfflineToOnlineFallback) {
+          for (const pid of priorityOrder) {
+            if (!localFallbacks.includes(pid)) {
+              const found = providers.find((p) => p.id === pid);
+              if (found && isConfigured(found)) {
+                executionList.push(found);
+              }
+            }
+          }
+        }
+      } else if (autoFailover) {
         for (const pid of priorityOrder) {
           if (pid !== targetProvider.id) {
             const found = providers.find((p) => p.id === pid);
@@ -2369,14 +2397,15 @@ export function getVerifiedDashboardModels(): VerifiedDashboardModel[] {
   ];
 
   for (const p of providers) {
-    if (p.id === "auto" || !p.enabled) continue;
+    if (p.id === "auto") continue;
+    const isLocal = p.category === "local";
+    if (!p.enabled && !isLocal) continue;
     const hasKey =
       extractKeysList(p.apiKey).length > 0 ||
       ((p.id === "gemini" || p.id === "antigravity") && Boolean(cfg.geminiKey?.trim()));
-    const isLocal = p.category === "local";
     const isVerified = p.status === "verified" || p.status === "ready" || p.status === "local_ready";
 
-    if (isLocal || hasKey || isVerified) {
+    if ((isLocal && (p.enabled || p.id === "ollama" || p.id === "freellmapi")) || hasKey || isVerified) {
       const healthyAvail = (p.availableModels || []).filter(
         (m) => m && !m.includes("3.8") && !m.includes("3.5") && m !== "gemini-2.5-flash-preview"
       );

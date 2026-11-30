@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -85,6 +85,12 @@ import { AngelLiveAtlasModule } from "./components/AngelLiveAtlasModule";
 import { AngelTeamWorkspace } from "./components/AngelTeamWorkspace";
 import { AngelToolsSuite } from "./components/AngelToolsSuite";
 import { AngelToolsHub } from "./components/AngelToolsHub";
+import { AngelAtoZSuiteModal } from "./components/AngelAtoZSuiteModal";
+import {
+  checkContentAndLikenessSafety,
+  evaluateChildSafetyTick,
+  loadChildSafetyState,
+} from "./modules/zero-doctor/zeroDoctorModule";
 import { AngelTopLeftWeatherClock } from "./components/AngelTopLeftWeatherClock";
 import {
   loadMorningYoutubeRoutine,
@@ -99,6 +105,7 @@ import {
 } from "./services/angelWindowsPatterns";
 import { runInvestigationResearch, runTeamOrchestrator, shouldActivateTeamOrchestrator } from "./services/angelSwarmOrchestrator";
 import { shouldUsePmTeamWorkflow } from "./services/angelTeamWorkflow";
+import { syncMainAngelSelectionToRouting } from "./services/angelModelRouter";
 import { tryHandleLocalTimeOrDate } from "./utils/quickUtilities";
 
 interface ChatMessage {
@@ -122,6 +129,99 @@ interface ThreatAlertPayload {
 }
 
 const brain = new CloudBrainService();
+
+const MemoizedChatMessage = memo(function MemoizedChatMessage({
+  msg,
+  isStreamingPlaceholder,
+  copied,
+  onSpeak,
+  onCopy,
+}: {
+  msg: ChatMessage;
+  isStreamingPlaceholder: boolean;
+  copied: boolean;
+  onSpeak: (text: string) => void;
+  onCopy: (id: string, text: string) => void;
+}) {
+  return (
+    <div
+      className={`flex flex-col ${
+        msg.role === "user" ? "items-end" : "items-start"
+      } space-y-1`}
+    >
+      <div
+        className={`p-4 rounded-3xl text-xs sm:text-sm leading-relaxed max-w-[85%] select-text backdrop-blur-2xl ${
+          msg.role === "user"
+            ? "bg-cyan-500/15 border border-cyan-400/30 text-cyan-50 shadow-md"
+            : "bg-white/[0.04] border border-white/15 text-slate-100 shadow-lg"
+        }`}
+      >
+        {msg.role === "assistant" && (
+          <div className="flex flex-wrap items-center gap-2 mb-2 pb-1.5 border-b border-white/10">
+            <span className="text-cyan-400 font-extrabold text-xs">✦ Angel AI</span>
+            {msg.agentStep && (
+              <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/40 text-[10px] font-mono font-bold text-cyan-200">
+                {msg.agentStep}
+              </span>
+            )}
+            {msg.actionExecuted && (
+              <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-[10px] font-bold text-emerald-300">
+                {msg.actionExecuted}
+              </span>
+            )}
+          </div>
+        )}
+
+        <p className="whitespace-pre-wrap">{msg.text || (isStreamingPlaceholder ? "Thinking..." : "")}</p>
+
+        {msg.role === "assistant" && msg.agentLogs && msg.agentLogs.length > 0 && (
+          <div className="mt-2.5 space-y-1 rounded-xl bg-black/35 border border-white/10 p-2.5 text-[11px] font-mono">
+            {msg.agentLogs.map((l) => (
+              <div key={`${l.step}-${l.tool}`} className="flex items-start gap-2">
+                <span
+                  className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase shrink-0 ${
+                    l.status === "error"
+                      ? "bg-rose-500/20 text-rose-300"
+                      : l.status === "running"
+                      ? "bg-amber-500/20 text-amber-300"
+                      : "bg-emerald-500/20 text-emerald-300"
+                  }`}
+                >
+                  {l.tool}
+                </span>
+                <span className="text-slate-300 break-all">{l.summary}</span>
+              </div>
+            ))}
+          </div>
+        )}
+
+        {msg.role === "assistant" && msg.actionPayload && (
+          <ActionResultCard payload={msg.actionPayload} />
+        )}
+
+        {msg.role === "assistant" && msg.text && (
+          <div className="flex items-center gap-2 mt-2 pt-1 border-t border-white/10 text-slate-400 text-xs">
+            <button
+              onClick={() => onSpeak(msg.text)}
+              title="Speak reply"
+              className="p-1 rounded hover:text-cyan-300 transition"
+            >
+              <Volume2 size={13} />
+            </button>
+            <button
+              onClick={() => onCopy(msg.id, msg.text)}
+              title="Copy text"
+              className="p-1 rounded hover:text-cyan-300 transition"
+            >
+              {copied ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
+            </button>
+          </div>
+        )}
+      </div>
+      <span className="text-[10px] text-slate-500 font-mono px-2">{msg.timestamp}</span>
+    </div>
+  );
+});
 
 export default function App() {
   const voiceRef = useRef<AngelVoiceEngine | null>(null);
@@ -150,6 +250,10 @@ export default function App() {
   const [showTeamBoard, setShowTeamBoard] = useState(false);
   const [showToolsSuite, setShowToolsSuite] = useState(false);
   const [showResourcesHub, setShowResourcesHub] = useState(false);
+  const [showAtoZSuite, setShowAtoZSuite] = useState<{
+    open: boolean;
+    tab: "cyber" | "safety" | "release";
+  }>({ open: false, tab: "cyber" });
   const [pendingWinMod, setPendingWinMod] = useState<WindowsModPattern | null>(null);
   const [winModOutput, setWinModOutput] = useState("");
 
@@ -351,8 +455,24 @@ export default function App() {
       }
       syncModels();
     };
+    const handleRoutingUpdated = (e: any) => {
+      const mainCfg = e?.detail?.main_angel_online;
+      if (mainCfg) {
+        if (!mainCfg.modelName || mainCfg.modelName === "Auto") {
+          localStorage.setItem("angel_active_provider", "auto");
+          localStorage.setItem("angel_primary_model", "auto-smart");
+        } else {
+          localStorage.setItem("angel_primary_model", mainCfg.modelName);
+          if (mainCfg.mode === "offline") {
+            localStorage.setItem("angel_active_provider", "ollama");
+          }
+        }
+      }
+      syncModels();
+    };
     window.addEventListener("angel-model-changed", handleModelChange);
     window.addEventListener("angel-models-updated", syncModels);
+    window.addEventListener("angel-model-routing-updated", handleRoutingUpdated);
     window.addEventListener("storage", syncModels);
 
     // Live model discovery on startup when Gemini key is present
@@ -383,6 +503,7 @@ export default function App() {
     return () => {
       window.removeEventListener("angel-model-changed", handleModelChange);
       window.removeEventListener("angel-models-updated", syncModels);
+      window.removeEventListener("angel-model-routing-updated", handleRoutingUpdated);
       window.removeEventListener("storage", syncModels);
     };
   }, []);
@@ -527,6 +648,52 @@ export default function App() {
     
     setShowModelDropdown(false);
     setMicErrorMessage(null);
+
+    // Non-Negotiable 100% Zero NSFW & Non-Consensual Face-Morphing Ban
+    const contentSafety = checkContentAndLikenessSafety(prompt);
+    if (!contentSafety.allowed) {
+      const blockedUserMsg: ChatMessage = {
+        id: `user_${Date.now()}`,
+        role: "user",
+        text: prompt,
+        timestamp: formattedTime,
+      };
+      const blockedBotMsg: ChatMessage = {
+        id: `assistant_${Date.now() + 1}`,
+        role: "assistant",
+        text: contentSafety.messageTa,
+        actionExecuted: "Zero NSFW / Likeness Ban",
+        timestamp: formattedTime,
+      };
+      setMessages((prev) => [...prev, blockedUserMsg, blockedBotMsg]);
+      return;
+    }
+
+    // Child Safety 10-Min Session Lock Gate
+    const childCheck = evaluateChildSafetyTick(loadChildSafetyState());
+    if (childCheck.nextState.locked) {
+      setShowAtoZSuite({ open: true, tab: "safety" });
+      const lockBotMsg: ChatMessage = {
+        id: `assistant_${Date.now() + 1}`,
+        role: "assistant",
+        text: "🔒 குழந்தை பாதுகாப்பு நேர வரம்பு முடிந்துள்ளது. தொடர பெற்றோர் அனுமதி (Parent Approval Unlock) வழங்கவும்.",
+        actionExecuted: "Child Safety Lock",
+        timestamp: formattedTime,
+      };
+      setMessages((prev) => [...prev, lockBotMsg]);
+      return;
+    }
+
+    // On-Demand A-to-Z Suite trigger (VPN / Ad-Block / Child Safety / Release Checklist)
+    if (/\b(a-?to-?z\s*suite|multi-?country\s*vpn|ad-?block|child\s*safety|release\s*checklist|grace\s*church\s*os\s*checklist)\b/i.test(prompt)) {
+      const targetTab =
+        /child\s*safety/i.test(prompt)
+          ? "safety"
+          : /release\s*checklist|grace\s*church/i.test(prompt)
+          ? "release"
+          : "cyber";
+      setShowAtoZSuite({ open: true, tab: targetTab });
+    }
 
     // Phase 3 Conversational Intent Router: spawn dedicated Acrylic Studio sub-window if matched
     const studioIntent = detectStudioIntent(prompt);
@@ -1260,6 +1427,20 @@ NEVER produce any Python (.py) code or dependencies.`;
               prev.map((m) => (m.id === assistantMsgId ? { ...m, agentStep: u.detail, agentLogs: u.logs } : m))
             );
           },
+          requestApproval: (req) =>
+            new Promise((resolve) => {
+              setPendingPermission({
+                req: {
+                  id: `agent_perm_${Date.now()}`,
+                  toolName: req.tool,
+                  serverOrScope: "Autonomous Agent (Second Brain Guard)",
+                  description: `Angel AI Autonomous Agent requests permission for ${req.tool} on "${req.target}".`,
+                  argsPreview: req.preview,
+                  riskLevel: req.tool === "exec_shell" ? "destructive" : "sensitive",
+                },
+                resolve,
+              });
+            }),
           onUiAction: (args: UiActionArgs) => {
             const performed: string[] = [];
             if (args.set_theme === "light" || args.set_theme === "dark") {
@@ -1317,7 +1498,7 @@ NEVER produce any Python (.py) code or dependencies.`;
         return;
       }
 
-      // 2. Query Gemini/Cloud Brain with streaming and 45s timeout safeguard
+      // 2. Query Gemini/Cloud Brain with rAF-throttled streaming and 45s timeout safeguard
       const timeoutPromise = new Promise<never>((_, reject) =>
         setTimeout(
           () => reject(new Error("AI response timed out after 45s. Check network connectivity or API key quota.")),
@@ -1325,19 +1506,43 @@ NEVER produce any Python (.py) code or dependencies.`;
         )
       );
 
+      let firstSentenceSpoken = false;
+      let latestChunk = "";
+      let chunkRafId: number | null = null;
+      const flushChunk = () => {
+        chunkRafId = null;
+        const textToApply = latestChunk;
+        setMessages((prev) =>
+          prev.map((m) => (m.id === assistantMsgId ? { ...m, text: textToApply } : m))
+        );
+      };
+
       const queryPromise = brain.askGemini(prompt, {
         screenBase64: screenB64,
         onChunk: (chunk) => {
-          setMessages((prev) =>
-            prev.map((m) => (m.id === assistantMsgId ? { ...m, text: chunk } : m))
-          );
+          latestChunk = chunk;
+          if (chunkRafId === null) {
+            chunkRafId = window.requestAnimationFrame(flushChunk);
+          }
         },
         onFirstSentence: (firstSentence) => {
-          voiceRef.current?.speak(firstSentence, () => setSpeaking(true), () => setSpeaking(false));
+          if (!voiceMuted && !firstSentenceSpoken && firstSentence.trim()) {
+            firstSentenceSpoken = true;
+            voiceRef.current?.speak(
+              firstSentence,
+              () => setSpeaking(true),
+              () => setSpeaking(false),
+              { turnId: assistantMsgId, isFirstSentence: true }
+            );
+          }
         },
       });
 
       const fullReply = await Promise.race([queryPromise, timeoutPromise]);
+      if (chunkRafId !== null) {
+        window.cancelAnimationFrame(chunkRafId);
+        chunkRafId = null;
+      }
 
       const finalMsgs = [
         ...updatedUserMsgs,
@@ -1352,9 +1557,14 @@ NEVER produce any Python (.py) code or dependencies.`;
         });
       }
 
-      // Automatically speak completed reply aloud if voice is unmuted
-      if (!voiceMuted) {
-        voiceRef.current?.speak(fullReply, () => setSpeaking(true), () => setSpeaking(false));
+      // Speak completed reply only if onFirstSentence did not already speak this turn
+      if (!voiceMuted && !firstSentenceSpoken) {
+        voiceRef.current?.speak(
+          fullReply,
+          () => setSpeaking(true),
+          () => setSpeaking(false),
+          { turnId: assistantMsgId }
+        );
       }
     } catch (err: any) {
       const errText = `⚠️ Error processing request: ${err?.message || err}`;
@@ -1503,11 +1713,20 @@ NEVER produce any Python (.py) code or dependencies.`;
     forceCloseApp();
   };
 
-  const handleCopyText = (id: string, text: string) => {
+  const handleCopyText = useCallback((id: string, text: string) => {
     navigator.clipboard.writeText(text);
     setCopiedId(id);
     setTimeout(() => setCopiedId(null), 2000);
-  };
+  }, []);
+
+  const handleSpeakMessage = useCallback((text: string) => {
+    voiceRef.current?.speak(
+      text,
+      () => setSpeaking(true),
+      () => setSpeaking(false),
+      { force: true }
+    );
+  }, []);
 
   return (
     <div
@@ -1886,92 +2105,16 @@ NEVER produce any Python (.py) code or dependencies.`;
                 </div>
               ) : (
                 /* CASE B: Conversation Stream */
-                <div className="flex-1 max-w-3xl w-full mx-auto space-y-4 pb-6 overflow-y-auto">
-                  {messages.map((msg) => (
-                    <div
+                <div className="flex-1 max-w-3xl w-full mx-auto space-y-4 pb-6 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  {messages.map((msg, idx) => (
+                    <MemoizedChatMessage
                       key={msg.id}
-                      className={`flex flex-col ${
-                        msg.role === "user" ? "items-end" : "items-start"
-                      } space-y-1`}
-                    >
-                      <div
-                        className={`p-4 rounded-3xl text-xs sm:text-sm leading-relaxed max-w-[85%] select-text backdrop-blur-2xl ${
-                          msg.role === "user"
-                            ? "bg-cyan-500/15 border border-cyan-400/30 text-cyan-50 shadow-md"
-                            : "bg-white/[0.04] border border-white/15 text-slate-100 shadow-lg"
-                        }`}
-                      >
-                        {msg.role === "assistant" && (
-                          <div className="flex flex-wrap items-center gap-2 mb-2 pb-1.5 border-b border-white/10">
-                            <span className="text-cyan-400 font-extrabold text-xs">✦ Angel AI</span>
-                            {msg.agentStep && (
-                              <span className="px-2 py-0.5 rounded-full bg-cyan-500/15 border border-cyan-400/40 text-[10px] font-mono font-bold text-cyan-200">
-                                {msg.agentStep}
-                              </span>
-                            )}
-                            {msg.actionExecuted && (
-                              <span className="px-2 py-0.5 rounded-full bg-emerald-500/20 border border-emerald-400/40 text-[10px] font-bold text-emerald-300">
-                                {msg.actionExecuted}
-                              </span>
-                            )}
-                          </div>
-                        )}
-
-                        <p className="whitespace-pre-wrap">{msg.text || (isProcessing ? "Thinking..." : "")}</p>
-
-                        {msg.role === "assistant" && msg.agentLogs && msg.agentLogs.length > 0 && (
-                          <div className="mt-2.5 space-y-1 rounded-xl bg-black/35 border border-white/10 p-2.5 text-[11px] font-mono">
-                            {msg.agentLogs.map((l) => (
-                              <div key={`${l.step}-${l.tool}`} className="flex items-start gap-2">
-                                <span
-                                  className={`px-1.5 py-0.5 rounded text-[9px] font-bold uppercase shrink-0 ${
-                                    l.status === "error"
-                                      ? "bg-rose-500/20 text-rose-300"
-                                      : l.status === "running"
-                                      ? "bg-amber-500/20 text-amber-300"
-                                      : "bg-emerald-500/20 text-emerald-300"
-                                  }`}
-                                >
-                                  {l.tool}
-                                </span>
-                                <span className="text-slate-300 break-all">{l.summary}</span>
-                              </div>
-                            ))}
-                          </div>
-                        )}
-
-                        {msg.role === "assistant" && msg.actionPayload && (
-                          <ActionResultCard payload={msg.actionPayload} />
-                        )}
-
-                        {/* Assistant Message Actions */}
-                        {msg.role === "assistant" && msg.text && (
-                          <div className="flex items-center gap-2 mt-2 pt-1 border-t border-white/10 text-slate-400 text-xs">
-                            <button
-                              onClick={() =>
-                                voiceRef.current?.speak(
-                                  msg.text,
-                                  () => setSpeaking(true),
-                                  () => setSpeaking(false)
-                                )
-                              }
-                              title="Speak reply"
-                              className="p-1 rounded hover:text-cyan-300 transition"
-                            >
-                              <Volume2 size={13} />
-                            </button>
-                            <button
-                              onClick={() => handleCopyText(msg.id, msg.text)}
-                              title="Copy text"
-                              className="p-1 rounded hover:text-cyan-300 transition"
-                            >
-                              {copiedId === msg.id ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
-                            </button>
-                          </div>
-                        )}
-                      </div>
-                      <span className="text-[10px] text-slate-500 font-mono px-2">{msg.timestamp}</span>
-                    </div>
+                      msg={msg}
+                      isStreamingPlaceholder={isProcessing && idx === messages.length - 1}
+                      copied={copiedId === msg.id}
+                      onSpeak={handleSpeakMessage}
+                      onCopy={handleCopyText}
+                    />
                   ))}
                   <div ref={messagesEndRef} />
                 </div>
@@ -2049,6 +2192,17 @@ NEVER produce any Python (.py) code or dependencies.`;
                       >
                         <HardDrive size={14} className="text-sky-400" />
                         <span>Add more drive</span>
+                      </button>
+
+                      <button
+                        onClick={() => {
+                          setShowAtoZSuite({ open: true, tab: "cyber" });
+                          setShowPlusMenu(false);
+                        }}
+                        className="w-full text-left px-3 py-2 rounded-xl hover:bg-white/10 flex items-center gap-2.5 text-slate-200"
+                      >
+                        <Wrench size={14} className="text-emerald-400" />
+                        <span>A-to-Z Security &amp; Release</span>
                       </button>
 
                       {/* More Uploads Expandable Submenu */}
@@ -2129,83 +2283,78 @@ NEVER produce any Python (.py) code or dependencies.`;
 
                 <div className="flex items-center gap-2">
 
-                {/* Model Version Selector */}
+                {/* Auto Model Button (Replaces Online / Model label in Main Prompt Bar) */}
                 <div className="relative hidden md:block">
                   <button
+                    type="button"
                     onClick={() => {
                       setShowModelDropdown(!showModelDropdown);
                       setShowPlusMenu(false);
-                      
                     }}
-                    className="px-2.5 py-1.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-mono text-slate-300 flex items-center gap-1.5 transition"
+                    title="Auto Routing (Main Angel: Online Brain | Teams & Background: Offline Brain)"
+                    className="px-2.5 py-1.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-[11px] font-mono text-slate-200 flex items-center gap-1.5 transition"
                   >
-                    {(() => {
-                      const activeItem = verifiedModels.find((m) => m.id === selectedModel || m.modelId === selectedModel);
-                      const isAuto =
-                        !activeItem ||
-                        activeItem.category === "router" ||
-                        selectedModel === "auto" ||
-                        selectedModel === "auto-smart" ||
-                        selectedModel === "Auto";
-                      if (isAuto) {
-                        return (
-                          <>
-                            <Sparkles size={11} className="text-amber-300" />
-                            <span>Auto</span>
-                          </>
-                        );
-                      }
-                      const modeTag = activeItem.category === "offline" ? "OFFLINE" : "ONLINE";
-                      const modeColor = activeItem.category === "offline" ? "text-emerald-300" : "text-cyan-300";
-                      return (
-                        <>
-                          <span className={`text-[9px] font-bold ${modeColor}`}>{modeTag}</span>
-                          <span className="truncate max-w-[110px]">{activeItem.label.split(" (")[0]}</span>
-                        </>
-                      );
-                    })()}
+                    <Sparkles size={11} className="text-amber-300" />
+                    <span>Auto</span>
                     <ChevronDown size={11} className="text-slate-400" />
                   </button>
 
                   {showModelDropdown && (
-                    <div className="absolute bottom-12 right-0 w-64 rounded-2xl bg-slate-950/95 border border-white/15 backdrop-blur-2xl shadow-2xl p-1.5 flex flex-col gap-0.5 z-50 text-xs max-h-72 overflow-y-auto">
-                      {verifiedModels.map((m) => (
-                        <button
-                          key={m.id}
-                          onClick={() => {
-                            setSelectedModel(m.id);
-                            localStorage.setItem("angel_active_provider", m.providerId || m.id);
-                            localStorage.setItem("angel_primary_model", m.modelId || m.id);
-                            window.dispatchEvent(
-                              new CustomEvent("angel-model-changed", {
-                                detail: { model: m.modelId || m.id, provider: m.providerId || m.id },
-                              })
-                            );
-                            setShowModelDropdown(false);
-                          }}
-                          className={`w-full text-left px-2.5 py-2 rounded-xl hover:bg-white/10 text-xs flex items-center justify-between gap-2 ${
-                            selectedModel === m.id ? "text-cyan-300 font-bold bg-white/10" : "text-slate-300"
-                          }`}
-                        >
-                          <span className="truncate">{m.label}</span>
-                          <span className="flex items-center gap-1.5 shrink-0">
-                            <span
-                              className={`text-[9px] px-1.5 py-0.5 rounded uppercase font-mono ${
-                                m.category === "offline"
-                                  ? "bg-emerald-500/20 text-emerald-300"
-                                  : m.category === "router"
-                                  ? "bg-amber-500/20 text-amber-300"
-                                  : "bg-cyan-500/20 text-cyan-300"
-                              }`}
-                            >
-                              {m.category}
-                            </span>
-                            {selectedModel === m.id && (
-                              <span className="w-1.5 h-1.5 rounded-full bg-cyan-400"></span>
-                            )}
-                          </span>
-                        </button>
-                      ))}
+                    <div className="absolute bottom-12 right-0 w-72 rounded-2xl bg-slate-950/95 border border-white/15 backdrop-blur-2xl shadow-2xl p-1.5 flex flex-col gap-1 z-50 text-xs max-h-80 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                      {(
+                        [
+                          { title: "Smart Router", items: verifiedModels.filter((m) => m.category === "router") },
+                          { title: "Online", items: verifiedModels.filter((m) => m.category === "online") },
+                          { title: "Offline / Local", items: verifiedModels.filter((m) => m.category === "offline") },
+                        ] as const
+                      ).map(
+                        (group) =>
+                          group.items.length > 0 && (
+                            <div key={group.title} className="space-y-0.5">
+                              <div className="px-2.5 pt-1.5 pb-0.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+                                {group.title}
+                              </div>
+                              {group.items.map((m) => (
+                                <button
+                                  key={m.id}
+                                  onClick={() => {
+                                    setSelectedModel(m.id);
+                                    localStorage.setItem("angel_active_provider", m.providerId || m.id);
+                                    localStorage.setItem("angel_primary_model", m.modelId || m.id);
+                                    syncMainAngelSelectionToRouting(m.providerId || m.id, m.modelId || m.id);
+                                    window.dispatchEvent(
+                                      new CustomEvent("angel-model-changed", {
+                                        detail: { model: m.modelId || m.id, provider: m.providerId || m.id },
+                                      })
+                                    );
+                                    setShowModelDropdown(false);
+                                  }}
+                                  className={`w-full text-left px-2.5 py-2 rounded-xl hover:bg-white/10 text-xs flex items-center justify-between gap-2 ${
+                                    selectedModel === m.id ? "text-cyan-300 font-bold bg-white/10" : "text-slate-300"
+                                  }`}
+                                >
+                                  <span className="truncate">{m.label}</span>
+                                  <span className="flex items-center gap-1.5 shrink-0">
+                                    <span
+                                      className={`text-[9px] px-1.5 py-0.5 rounded uppercase font-mono ${
+                                        m.category === "offline"
+                                          ? "bg-emerald-500/20 text-emerald-300"
+                                          : m.category === "router"
+                                          ? "bg-amber-500/20 text-amber-300"
+                                          : "bg-cyan-500/20 text-cyan-300"
+                                      }`}
+                                    >
+                                      {m.category}
+                                    </span>
+                                    {selectedModel === m.id && (
+                                      <span className="w-1.5 h-1.5 rounded-full bg-cyan-400"></span>
+                                    )}
+                                  </span>
+                                </button>
+                              ))}
+                            </div>
+                          )
+                      )}
                     </div>
                   )}
                 </div>
@@ -2308,6 +2457,14 @@ NEVER produce any Python (.py) code or dependencies.`;
           brain={brain}
         />
       )}
+
+      {/* A-to-Z Zero-Python Cybersecurity, Child Safety & Release Suite */}
+      <AngelAtoZSuiteModal
+        open={showAtoZSuite.open}
+        initialTab={showAtoZSuite.tab}
+        onClose={() => setShowAtoZSuite((prev) => ({ ...prev, open: false }))}
+        brain={brain}
+      />
 
       {/* Master Control Center Glass Modal Overlay */}
       {closeBackupPrompt && (

@@ -1,4 +1,5 @@
 import { angelAgentClient } from "./angelAgentClient";
+import { askRoutedBrain } from "./angelModelRouter";
 import { CloudBrainService } from "./cloudBrain";
 
 export interface TeamSubTask {
@@ -80,9 +81,20 @@ Strict rules: Zero Python, _raw/ is strictly read-only, telemetry=false, and any
 Respond ONLY with JSON:
 {"plan_ta":"<2-sentence Tamil summary>","tasks":[{"id":"b1","title":"<short title>","what_to_build":"<scope>","what_not_to_touch":"<_raw/, unrelated modules>","done_criteria":"<exact criteria>"}]}`;
 
-  const coordRaw = await brain.askGemini(`${coordPrompt}\n\n[AGENTS.md]\n${agentsCtx}\n\nUSER GOAL:\n${goal}`);
+  const coordRes = await askRoutedBrain(
+    "team_offline",
+    `${coordPrompt}\n\n[AGENTS.md]\n${agentsCtx}\n\nUSER GOAL:\n${goal}`,
+    brain,
+    {
+      allowOnlineEscalation: false,
+      systemInstructionOverride: "You are Angel AI's Offline Team Coordinator. Respond ONLY with valid JSON.",
+    }
+  );
+  const coordRaw = coordRes.ok ? coordRes.text : "";
   let tasks: TeamSubTask[] = [];
-  let planTa = "பணியை Coordinator பிரித்து Builders-க்கு வழங்கியுள்ளது.";
+  let planTa = coordRes.ok
+    ? "பணியை Coordinator பிரித்து Builders-க்கு வழங்கியுள்ளது."
+    : coordRes.errorTa || "ஆஃப்லைன் மூளை கிடைக்காததால் அடிப்படைத் திட்டம் உருவாக்கப்பட்டது.";
 
   try {
     const jsonMatch = coordRaw.match(/\{[\s\S]*"tasks"[\s\S]*\}/);
@@ -139,7 +151,11 @@ What NOT to touch: ${task.whatNotToTouch}
 Done Criteria: ${task.doneCriteria}
 Rules: Strictly Zero-Python (Rust/TS/React only). Never modify _raw/. Reply concisely in Tamil (with code/file details if needed).`;
       try {
-        const out = await brain.askGemini(workerPrompt);
+        const res = await askRoutedBrain("team_offline", workerPrompt, brain, {
+          allowOnlineEscalation: false,
+          systemInstructionOverride: "You are a scoped Zero-Python Builder. Reply concisely in Tamil.",
+        });
+        const out = res.ok ? res.text : res.errorTa || "Offline builder unavailable.";
         return { ...task, status: "Done" as const, output: out.trim() };
       } catch (err: any) {
         return { ...task, status: "Done" as const, output: `Builder note: ${err?.message || err}` };
@@ -159,7 +175,11 @@ Verify these Builder outputs against:
 Outputs:\n${completedBuilders.map((b) => `[${b.title}]\n${b.output}`).join("\n\n")}
 Reply ONLY with JSON: {"verdict":"PASS"|"NEEDS_FIX","notes_ta":"<concise Tamil verification note>","fix_hint":"<if NEEDS_FIX>"}`;
 
-  const checkerRaw = await brain.askGemini(checkerPrompt);
+  const checkerRes = await askRoutedBrain("checker_offline", checkerPrompt, brain, {
+    allowOnlineEscalation: false,
+    systemInstructionOverride: "You are Angel AI's Offline Checker. Reply ONLY with valid JSON.",
+  });
+  const checkerRaw = checkerRes.ok ? checkerRes.text : "";
   let checker: CheckerReview = {
     verdict: "PASS",
     notesTa: "அனைத்து Builders பணிகளும் Zero-Python மற்றும் பாதுகாப்பு விதிகளுடன் சரிபார்க்கப்பட்டன.",
@@ -195,11 +215,19 @@ Reply ONLY with JSON: {"verdict":"PASS"|"NEEDS_FIX","notes_ta":"<concise Tamil v
     emitState(state);
 
     try {
-      const revised = await brain.askGemini(
-        `Revise your output to fix Checker feedback: ${fixHint}\nOriginal:\n${target.output}\nReply concisely in Tamil.`
+      const revisedRes = await askRoutedBrain(
+        "team_offline",
+        `Revise your output to fix Checker feedback: ${fixHint}\nOriginal:\n${target.output}\nReply concisely in Tamil.`,
+        brain,
+        {
+          allowOnlineEscalation: false,
+          systemInstructionOverride: "You are a scoped Zero-Python Builder. Reply concisely in Tamil.",
+        }
       );
-      completedBuilders[0] = { ...target, status: "Done", output: revised.trim() };
-      checker = { ...checker, verdict: "PASS", notesTa: `${checker.notesTa} (திருத்தம் செய்யப்பட்டது)` };
+      if (revisedRes.ok && revisedRes.text.trim()) {
+        completedBuilders[0] = { ...target, status: "Done", output: revisedRes.text.trim() };
+        checker = { ...checker, verdict: "PASS", notesTa: `${checker.notesTa} (திருத்தம் செய்யப்பட்டது)` };
+      }
     } catch {}
   }
 
@@ -244,5 +272,9 @@ export async function runInvestigationResearch(
 
 ${contextBlock}`;
 
-  return (await brain.askGemini(prompt)).trim();
+  const researchRes = await askRoutedBrain("research_offline", prompt, brain, {
+    allowOnlineEscalation: false,
+    systemInstructionOverride: "நீங்கள் ஏஞ்சல் AI ஆஃப்லைன் ஆராய்ச்சி உதவியாளர். தமிழ் Unicode-இல் மட்டும் தெளிவாகப் பதிலளிக்கவும்.",
+  });
+  return (researchRes.ok ? researchRes.text : researchRes.errorTa || "ஆஃப்லைன் ஆராய்ச்சி மூளை கிடைக்கவில்லை.").trim();
 }

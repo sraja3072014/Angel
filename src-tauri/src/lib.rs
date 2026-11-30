@@ -1813,11 +1813,38 @@ fn resolve_agent_path(path: &str) -> Result<std::path::PathBuf, String> {
 }
 
 #[tauri::command]
-async fn agent_exec_shell(command: String) -> Result<serde_json::Value, String> {
+async fn agent_exec_shell(
+    command: String,
+    allow_once: Option<bool>,
+    idempotency_key: Option<String>,
+) -> Result<serde_json::Value, String> {
     let trimmed = command.trim().to_string();
     if trimmed.is_empty() {
         return Err("Shell command cannot be empty".to_string());
     }
+    let brain_root = angel_brain_guard::ensure_second_brain_layout()?;
+    let safety = angel_brain_guard::load_safety_config(&brain_root);
+    let allow_now = allow_once.unwrap_or(false);
+    let audit_key = idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(|k| k.to_string())
+        .unwrap_or_else(|| format!("agent_shell_{}", trimmed.chars().take(48).collect::<String>()));
+
+    if !safety.allow_actions && !safety.skip_allow && !allow_now {
+        let _ = angel_brain_guard::record_audit_event(
+            &brain_root,
+            &audit_key,
+            "agent_shell",
+            &trimmed,
+            "denied",
+            "approval_required",
+            "Autonomous shell command blocked pending Action Approval",
+        );
+        return Err(format!("APPROVAL_REQUIRED: Shell command '{trimmed}' requires approval."));
+    }
+
     let lower = trimmed.to_lowercase();
     let blocked = [
         "format ",
@@ -1836,14 +1863,33 @@ async fn agent_exec_shell(command: String) -> Result<serde_json::Value, String> 
         "restart-computer",
     ];
     if blocked.iter().any(|b| lower.contains(b)) {
+        let _ = angel_brain_guard::record_audit_event(
+            &brain_root,
+            &audit_key,
+            "agent_shell",
+            &trimmed,
+            "denied",
+            "safety_blocked",
+            "Blocked destructive disk/system command by Angel Safety Guard",
+        );
         return Err("Blocked destructive disk/system command by Angel Safety Guard".to_string());
     }
 
+    let gate = if allow_now { "allow_once" } else { "allow_actions" };
+    let active_key = angel_brain_guard::begin_idempotent_action(
+        &brain_root,
+        idempotency_key.as_deref(),
+        "agent_shell",
+        &trimmed,
+        gate,
+    )?;
+
     let repo_root = resolve_repo_root();
-    tauri::async_runtime::spawn_blocking(move || {
+    let cmd_for_worker = trimmed.clone();
+    let exec_res = tauri::async_runtime::spawn_blocking(move || -> Result<serde_json::Value, String> {
         let mut cmd = Command::new("powershell");
         cmd.current_dir(&repo_root);
-        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &trimmed]);
+        cmd.args(["-NoProfile", "-NonInteractive", "-Command", &cmd_for_worker]);
         #[cfg(target_os = "windows")]
         cmd.creation_flags(CREATE_NO_WINDOW);
 
@@ -1859,7 +1905,35 @@ async fn agent_exec_shell(command: String) -> Result<serde_json::Value, String> 
         }))
     })
     .await
-    .map_err(|e| format!("Shell worker error: {e}"))?
+    .map_err(|e| format!("Shell worker error: {e}"))?;
+
+    match exec_res {
+        Ok(val) => {
+            let ok = val.get("ok").and_then(|v| v.as_bool()).unwrap_or(false);
+            angel_brain_guard::finish_idempotent_action(
+                &brain_root,
+                active_key.as_deref().or(Some(&audit_key)),
+                "agent_shell",
+                &trimmed,
+                if ok { "completed" } else { "failed" },
+                gate,
+                if ok { "Autonomous shell command executed" } else { "Autonomous shell command returned non-zero status" },
+            );
+            Ok(val)
+        }
+        Err(e) => {
+            angel_brain_guard::finish_idempotent_action(
+                &brain_root,
+                active_key.as_deref().or(Some(&audit_key)),
+                "agent_shell",
+                &trimmed,
+                "failed",
+                gate,
+                &e,
+            );
+            Err(e)
+        }
+    }
 }
 
 #[tauri::command]
@@ -1870,19 +1944,136 @@ fn agent_read_file(path: String) -> Result<String, String> {
 }
 
 #[tauri::command]
-fn agent_write_file(path: String, content: String) -> Result<String, String> {
+fn agent_write_file(
+    path: String,
+    content: String,
+    allow_once: Option<bool>,
+    idempotency_key: Option<String>,
+) -> Result<String, String> {
     let resolved = resolve_agent_path(&path)?;
-    let lower = resolved.to_string_lossy().to_lowercase();
+    let brain_root = angel_brain_guard::ensure_second_brain_layout()?;
+    let safety = angel_brain_guard::load_safety_config(&brain_root);
+    let allow_now = allow_once.unwrap_or(false);
+    let resolved_str = resolved.to_string_lossy().to_string();
+    let audit_key = idempotency_key
+        .as_deref()
+        .map(str::trim)
+        .filter(|k| !k.is_empty())
+        .map(|k| k.to_string())
+        .unwrap_or_else(|| format!("agent_write_{}", resolved_str));
+
+    if angel_brain_guard::is_raw_path(&resolved) {
+        let _ = angel_brain_guard::record_audit_event(
+            &brain_root,
+            &audit_key,
+            "agent_write",
+            &resolved_str,
+            "denied",
+            "raw_read_only_violation",
+            "Blocked attempt to write into _raw/",
+        );
+        return Err("SAFETY_BLOCKED: _raw/ is strictly read-only.".to_string());
+    }
+
+    let lower = resolved_str.to_lowercase();
     if lower.starts_with("c:\\windows") || lower.starts_with("c:\\program files") {
+        let _ = angel_brain_guard::record_audit_event(
+            &brain_root,
+            &audit_key,
+            "agent_write",
+            &resolved_str,
+            "denied",
+            "safety_blocked",
+            "Blocked write to protected Windows system directory",
+        );
         return Err("Blocked write to protected Windows system directory by Angel Safety Guard".to_string());
     }
+
+    if !safety.allow_actions && !safety.skip_allow && !allow_now {
+        let _ = angel_brain_guard::record_audit_event(
+            &brain_root,
+            &audit_key,
+            "agent_write",
+            &resolved_str,
+            "denied",
+            "approval_required",
+            "Autonomous file write blocked pending Action Approval",
+        );
+        return Err(format!("APPROVAL_REQUIRED: Write to '{}' requires approval.", resolved_str));
+    }
+
+    let gate = if allow_now { "allow_once" } else { "allow_actions" };
+    let active_key = angel_brain_guard::begin_idempotent_action(
+        &brain_root,
+        idempotency_key.as_deref(),
+        "agent_write",
+        &resolved_str,
+        gate,
+    )?;
+
     if let Some(parent) = resolved.parent() {
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("Failed to create parent dirs: {e}"))?;
     }
-    std::fs::write(&resolved, content.as_bytes())
-        .map_err(|e| format!("Failed to write '{}': {e}", resolved.display()))?;
-    Ok(resolved.to_string_lossy().to_string())
+    match std::fs::write(&resolved, content.as_bytes()) {
+        Ok(_) => {
+            angel_brain_guard::finish_idempotent_action(
+                &brain_root,
+                active_key.as_deref().or(Some(&audit_key)),
+                "agent_write",
+                &resolved_str,
+                "completed",
+                gate,
+                &format!("Wrote {} bytes to {}", content.len(), resolved_str),
+            );
+            Ok(resolved_str)
+        }
+        Err(e) => {
+            let err_msg = format!("Failed to write '{}': {e}", resolved.display());
+            angel_brain_guard::finish_idempotent_action(
+                &brain_root,
+                active_key.as_deref().or(Some(&audit_key)),
+                "agent_write",
+                &resolved_str,
+                "failed",
+                gate,
+                &err_msg,
+            );
+            Err(err_msg)
+        }
+    }
+}
+
+#[tauri::command]
+async fn pick_folder_dialog() -> Result<Option<String>, String> {
+    #[cfg(target_os = "windows")]
+    {
+        let out = tauri::async_runtime::spawn_blocking(|| -> Result<Option<String>, String> {
+            let mut cmd = Command::new("powershell");
+            cmd.args([
+                "-NoProfile",
+                "-STA",
+                "-NonInteractive",
+                "-Command",
+                "Add-Type -AssemblyName System.Windows.Forms; $d = New-Object System.Windows.Forms.FolderBrowserDialog; $d.Description = 'Select Folder or Drive for Angel OS Doctor'; if ($d.ShowDialog() -eq 'OK') { Write-Output $d.SelectedPath }",
+            ]);
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            let output = cmd.output().map_err(|e| format!("Folder dialog failed: {e}"))?;
+            let path = String::from_utf8_lossy(&output.stdout).trim().to_string();
+            if path.is_empty() {
+                Ok(None)
+            } else {
+                Ok(Some(path))
+            }
+        })
+        .await
+        .map_err(|e| format!("Dialog worker error: {e}"))??;
+        return Ok(out);
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Ok(None)
+    }
 }
 
 #[tauri::command]
@@ -2236,6 +2427,7 @@ pub fn run() {
             angel_coding_tools::run_shell_command,
             open_youtube_routine_url,
             stop_youtube_routine_audio,
+            pick_folder_dialog,
             run_github_backup
         ])
         .run(tauri::generate_context!())

@@ -12,6 +12,8 @@ export interface AgentStepLog {
   tool: string;
   status: "running" | "done" | "error";
   summary: string;
+  output?: string;
+  path?: string;
 }
 
 export interface AgentStepUpdate {
@@ -28,6 +30,11 @@ export interface AgentContext {
   screenBase64?: string;
   onUiAction: (args: UiActionArgs) => string;
   onStepUpdate?: (update: AgentStepUpdate) => void;
+  requestApproval?: (req: {
+    tool: string;
+    target: string;
+    preview: string;
+  }) => Promise<"allow_once" | "allow_session" | "deny">;
 }
 
 interface ParsedToolCall {
@@ -143,17 +150,71 @@ export function shouldUseAutonomousAgent(prompt: string, workspaceMode: string):
   return enAction || fileOrPathIntent || directUiAction || taAction;
 }
 
-async function executeTool(call: ParsedToolCall, context: AgentContext): Promise<{ raw: string; summary: string; ok: boolean }> {
+async function invokeWithApproval<T>(
+  tool: string,
+  target: string,
+  preview: string,
+  sessionApprovedRef: { current: boolean },
+  context: AgentContext,
+  runner: (allowOnce: boolean) => Promise<T>
+): Promise<{ ok: true; value: T } | { ok: false; error: string }> {
+  try {
+    const value = await runner(sessionApprovedRef.current);
+    return { ok: true, value };
+  } catch (err: any) {
+    const msg = err?.message || String(err);
+    if (!msg.includes("APPROVAL_REQUIRED:") || !context.requestApproval) {
+      return { ok: false, error: msg };
+    }
+    const decision = await context.requestApproval({ tool, target, preview });
+    if (decision === "deny") {
+      return { ok: false, error: `Action denied by user (${tool}: ${target}).` };
+    }
+    if (decision === "allow_session") {
+      sessionApprovedRef.current = true;
+    }
+    try {
+      const retryVal = await runner(true);
+      return { ok: true, value: retryVal };
+    } catch (retryErr: any) {
+      return { ok: false, error: retryErr?.message || String(retryErr) };
+    }
+  }
+}
+
+async function executeTool(
+  call: ParsedToolCall,
+  context: AgentContext,
+  idempotencyKey: string,
+  sessionApprovedRef: { current: boolean }
+): Promise<{ raw: string; summary: string; ok: boolean; output?: string; path?: string }> {
   try {
     if (call.tool === "exec_shell") {
       const command = String(call.args.command || "").trim();
       if (!command) return { raw: "Error: exec_shell requires a non-empty command.", summary: "Missing command", ok: false };
-      const res = await invoke<{ ok: boolean; stdout: string; stderr: string }>("agent_exec_shell", { command });
+      const attempt = await invokeWithApproval(
+        "exec_shell",
+        command.slice(0, 80),
+        command,
+        sessionApprovedRef,
+        context,
+        (allowOnce) =>
+          invoke<{ ok: boolean; stdout: string; stderr: string }>("agent_exec_shell", {
+            command,
+            allowOnce,
+            idempotencyKey,
+          })
+      );
+      if (!attempt.ok) {
+        return { raw: attempt.error, summary: attempt.error, ok: false, output: attempt.error };
+      }
+      const res = attempt.value;
       const out = (res.stdout || res.stderr || (res.ok ? "Executed cleanly." : "Failed")).trim();
       return {
         raw: JSON.stringify(res),
         summary: `Command output: ${out.slice(0, 140)}${out.length > 140 ? "..." : ""}`,
         ok: Boolean(res.ok),
+        output: out,
       };
     }
 
@@ -165,6 +226,8 @@ async function executeTool(call: ParsedToolCall, context: AgentContext): Promise
         raw: content.length > 4000 ? `${content.slice(0, 4000)}\n...[truncated]` : content,
         summary: `File read: ${path} (${content.length} chars)`,
         ok: true,
+        path,
+        output: `${content.length} chars read`,
       };
     }
 
@@ -172,23 +235,42 @@ async function executeTool(call: ParsedToolCall, context: AgentContext): Promise
       const path = String(call.args.path || "").trim();
       const content = String(call.args.content ?? "");
       if (!path) return { raw: "Error: write_file requires a path.", summary: "Missing path", ok: false };
-      const writtenPath = await invoke<string>("agent_write_file", { path, content });
+      const attempt = await invokeWithApproval(
+        "write_file",
+        path,
+        `Path: ${path}\nBytes: ${content.length}`,
+        sessionApprovedRef,
+        context,
+        (allowOnce) =>
+          invoke<string>("agent_write_file", {
+            path,
+            content,
+            allowOnce,
+            idempotencyKey,
+          })
+      );
+      if (!attempt.ok) {
+        return { raw: attempt.error, summary: attempt.error, ok: false, path, output: attempt.error };
+      }
+      const writtenPath = attempt.value;
       return {
         raw: `Successfully wrote ${content.length} chars to ${writtenPath}`,
         summary: `File written: ${writtenPath} (${content.length} chars)`,
         ok: true,
+        path: writtenPath,
+        output: `${content.length} chars written`,
       };
     }
 
     if (call.tool === "ui_action") {
       const msg = context.onUiAction(call.args as UiActionArgs);
-      return { raw: msg, summary: msg, ok: true };
+      return { raw: msg, summary: msg, ok: true, output: msg };
     }
 
     return { raw: "Unknown tool.", summary: "Unknown tool", ok: false };
   } catch (err: any) {
     const msg = `Tool error: ${err?.message || String(err)}`;
-    return { raw: msg, summary: msg, ok: false };
+    return { raw: msg, summary: msg, ok: false, output: msg };
   }
 }
 
@@ -197,6 +279,8 @@ export async function runAutonomousAgent(
   context: AgentContext
 ): Promise<{ replyText: string; stepsUsed: string[]; logs: AgentStepLog[] }> {
   const MAX_STEPS = 6;
+  const runId = `run_${Date.now()}`;
+  const sessionApprovedRef = { current: false };
   const stepsUsed: string[] = [];
   const scratchpad: string[] = [];
   const logs: AgentStepLog[] = [];
@@ -212,8 +296,8 @@ export async function runAutonomousAgent(
 
       const turnPrompt =
         scratchpad.length === 0
-          ? `${AGENT_SYSTEM_PROMPT}\n\nUSER REQUEST:\n${userPrompt}`
-          : `${AGENT_SYSTEM_PROMPT}\n\nUSER REQUEST:\n${userPrompt}\n\nEXECUTION HISTORY:\n${scratchpad.join(
+          ? `USER REQUEST:\n${userPrompt}`
+          : `USER REQUEST:\n${userPrompt}\n\nEXECUTION HISTORY:\n${scratchpad.join(
               "\n"
             )}\n\nContinue: either emit the next JSON tool call or provide the final response to the user.`;
 
@@ -221,6 +305,7 @@ export async function runAutonomousAgent(
         context.brain.askGemini(turnPrompt, {
           screenBase64: step === 1 ? context.screenBase64 : undefined,
           skipCache: true,
+          systemInstructionOverride: AGENT_SYSTEM_PROMPT,
         }),
         new Promise<never>((_, reject) =>
           setTimeout(() => reject(new Error("Agent step timed out after 45s.")), 45000)
@@ -258,12 +343,15 @@ export async function runAutonomousAgent(
         logs: [...logs, runningLog],
       });
 
-      const obs = await executeTool(toolCall, context);
+      const idempotencyKey = `${runId}_s${step}_${toolCall.tool}`;
+      const obs = await executeTool(toolCall, context, idempotencyKey, sessionApprovedRef);
       logs.push({
         step,
         tool: toolCall.tool,
         status: obs.ok ? "done" : "error",
         summary: obs.summary,
+        output: obs.output,
+        path: obs.path,
       });
       context.onStepUpdate?.({
         step,

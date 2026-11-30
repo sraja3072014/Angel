@@ -28,8 +28,30 @@ import {
   Database,
   ChevronRight,
   Zap,
+  FolderOpen,
+  Globe,
+  Link2,
 } from "lucide-react";
 import { speakSecurityAlert } from "../services/voiceEngine";
+import { useUiStrings } from "../i18n/uiStrings";
+import {
+  CybersecurityState,
+  VPN_COUNTRIES,
+  VpnCountryCode,
+  loadCybersecurityState,
+  saveCybersecurityState,
+  toggleVpnTunnel,
+} from "../modules/cybersecurity/cybersecurityModule";
+import {
+  checkSuspiciousLinkOrFile,
+  createRestoreSnapshot,
+  executeApprovedTempCleanup,
+  executeUninstallLeftoverCleanup,
+  getStartupImpactItems,
+  pickFolderPath,
+  runRegistryHealthScan,
+  runTempCleanerPreview,
+} from "../modules/os-doctor/osDoctorModule";
 
 export interface CanaryGuardStatus {
   active: boolean;
@@ -181,15 +203,35 @@ export function CyberShieldSecuritySuite({
   initialTab?: string;
   onClose?: () => void;
 }) {
+  const [ui] = useUiStrings();
+  const isTa = ui.lang === "ta";
   const [activeTab, setActiveTab] = useState<
-    "overview" | "protection" | "firewall_usb" | "scan_forensics" | "quarantine"
+    "overview" | "protection" | "firewall_usb" | "scan_forensics" | "quarantine" | "settings"
   >(() => {
     if (initialTab === "firewall" || initialTab === "usb") return "firewall_usb";
     if (initialTab === "scan" || initialTab === "forensics" || initialTab === "rectifier") return "scan_forensics";
     if (initialTab === "quarantine" || initialTab === "reports") return "quarantine";
+    if (initialTab === "settings") return "settings";
     if (initialTab === "protection" || initialTab === "shields") return "protection";
     return "overview";
   });
+  const [showMoreOverviewDetails, setShowMoreOverviewDetails] = useState(false);
+  const [overviewDetailView, setOverviewDetailView] = useState<"protection" | "firewall_usb" | "scan_forensics">("protection");
+
+  // Multi-Country VPN, Ad-Block & Silent Focus State
+  const [cyberState, setCyberState] = useState<CybersecurityState>(() => loadCybersecurityState());
+
+  // OS Doctor Expanded Tools State (Temp Cleaner, Registry Check, Uninstall Cleanup, Snapshot, Link Check)
+  const [tempPreview, setTempPreview] = useState<{ estimatedMb: number; targets: string[] } | null>(null);
+  const [tempApprove, setTempApprove] = useState(false);
+  const [tempStatusMsg, setTempStatusMsg] = useState("");
+  const [registryStatusMsg, setRegistryStatusMsg] = useState("");
+  const [uninstallPath, setUninstallPath] = useState("");
+  const [uninstallApprove, setUninstallApprove] = useState(false);
+  const [uninstallStatusMsg, setUninstallStatusMsg] = useState("");
+  const [snapshotStatusMsg, setSnapshotStatusMsg] = useState("");
+  const [linkCheckInput, setLinkCheckInput] = useState("");
+  const [linkCheckMsg, setLinkCheckMsg] = useState("");
 
   // Modules Persistence
   const [modules, setModules] = useState<ShieldModulesState>(() => {
@@ -555,12 +597,12 @@ export function CyberShieldSecuritySuite({
   };
 
   return (
-    <div className="w-full h-full bg-[#030712] text-slate-100 flex flex-col overflow-hidden font-sans select-none border border-cyan-500/30 rounded-3xl shadow-[0_0_50px_rgba(6,182,212,0.15)] backdrop-blur-2xl">
-      {/* TOP HERO STATUS BANNER */}
-      <div className="px-6 py-4 bg-gradient-to-r from-slate-950 via-slate-900 to-slate-950 border-b border-white/10 flex items-center justify-between">
+    <div className="w-full max-w-6xl mx-auto h-full max-h-[90vh] bg-[#030712] text-slate-100 flex flex-col overflow-hidden font-sans select-none border border-cyan-500/30 rounded-3xl shadow-[0_0_50px_rgba(6,182,212,0.15)] backdrop-blur-2xl">
+      {/* TOP HERO STATUS BANNER (Clean header: Quick Fix All moved to Firewall) */}
+      <div className="px-6 py-4 bg-gradient-to-r from-slate-950 via-slate-900 to-slate-950 border-b border-white/10 flex items-center justify-between gap-3">
         <div className="flex items-center gap-4">
           <div
-            className={`w-11 h-11 rounded-2xl flex items-center justify-center border shadow-lg ${
+            className={`w-11 h-11 rounded-2xl flex items-center justify-center border shadow-lg shrink-0 ${
               isSecure
                 ? "bg-emerald-500/10 border-emerald-400/40 text-emerald-400 shadow-emerald-500/20"
                 : "bg-amber-500/10 border-amber-400/40 text-amber-400 shadow-amber-500/20"
@@ -569,9 +611,9 @@ export function CyberShieldSecuritySuite({
             {isSecure ? <ShieldCheck size={24} /> : <ShieldAlert size={24} />}
           </div>
           <div>
-            <div className="flex items-center gap-2">
+            <div className="flex items-center gap-2 flex-wrap">
               <span className="text-xs font-mono tracking-widest uppercase text-slate-400">
-                Angel CyberShield Command Center
+                {isTa ? "ஏஞ்சல் சைபர்ஷீல்டு கட்டளை மையம்" : "Angel CyberShield Command Center"}
               </span>
               <span
                 className={`text-[10px] font-extrabold px-2 py-0.5 rounded-full uppercase tracking-wider ${
@@ -580,32 +622,35 @@ export function CyberShieldSecuritySuite({
                     : "bg-rose-500/20 text-rose-300 border border-rose-400/30"
                 }`}
               >
-                {isSecure ? "PROTECTION STATUS – SECURE" : "ATTENTION REQUIRED"}
+                {isSecure
+                  ? isTa
+                    ? "பாதுகாப்பு நிலை – பாதுகாப்பானது"
+                    : "PROTECTION STATUS – SECURE"
+                  : isTa
+                  ? "கவனம் தேவை"
+                  : "ATTENTION REQUIRED"}
               </span>
             </div>
-            <h1 className="text-lg font-black text-white tracking-tight flex items-center gap-2">
-              <span>Sovereign Endpoint Defense & Threat Radar</span>
+            <h1 className="text-xl sm:text-2xl font-black text-white tracking-tight flex flex-wrap items-center gap-2.5">
+              <span>
+                {isTa
+                  ? "முழுமையான முனையப் பாதுகாப்பு மற்றும் அச்சுறுத்தல் ரேடார்"
+                  : "Sovereign Endpoint Defense & Threat Radar"}
+              </span>
               <span className="text-xs font-semibold text-slate-400">
-                (Readiness Score: <b className={isSecure ? "text-emerald-400" : "text-amber-400"}>{readinessScore}%</b>)
+                ({isTa ? "தயார் மதிப்பெண்" : "Readiness Score"}:{" "}
+                <b className={isSecure ? "text-emerald-400" : "text-amber-400"}>{readinessScore}%</b>)
               </span>
             </h1>
           </div>
         </div>
 
         <div className="flex items-center gap-3">
-          <button
-            onClick={handleQuickFixAll}
-            disabled={isHardening}
-            className="flex items-center gap-2 px-4 py-2 rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-500 hover:from-cyan-400 hover:to-emerald-400 text-slate-950 font-extrabold text-xs shadow-lg shadow-cyan-500/25 transition active:scale-95 disabled:opacity-50"
-          >
-            <Sparkles size={14} />
-            <span>{isHardening ? "Securing System..." : "Quick Fix All"}</span>
-          </button>
           {onClose && (
             <button
               onClick={onClose}
               className="p-2 rounded-xl bg-white/5 hover:bg-white/10 text-slate-400 hover:text-white transition"
-              title="Close Security Suite"
+              title={isTa ? "மூடு" : "Close Security Suite"}
             >
               <X size={18} />
             </button>
@@ -613,143 +658,18 @@ export function CyberShieldSecuritySuite({
         </div>
       </div>
 
-      {/* TOP RADAR & 3 STAT CARDS HERO SECTION */}
-      <div className="px-6 py-4 bg-slate-950/60 border-b border-white/5 grid grid-cols-1 md:grid-cols-4 gap-4 items-center">
-        {/* Animated Sci-Fi Holographic Threat Radar & Rotating Shield */}
-        <div className="relative flex items-center gap-4 bg-white/5 p-3 rounded-2xl border border-white/10">
-          <div className="relative w-16 h-16 flex items-center justify-center shrink-0">
-            {/* Radar Sweeping Rings */}
-            <div
-              className={`absolute inset-0 rounded-full border border-dashed animate-spin ${
-                isSecure ? "border-cyan-400/50" : "border-rose-400/50"
-              }`}
-              style={{ animationDuration: "8s" }}
-            />
-            <div
-              className={`absolute inset-2 rounded-full border border-dotted animate-spin ${
-                isSecure ? "border-emerald-400/60" : "border-amber-400/60"
-              }`}
-              style={{ animationDuration: "5s", animationDirection: "reverse" }}
-            />
-            <div
-              className={`w-8 h-8 rounded-full flex items-center justify-center shadow-lg ${
-                isSecure
-                  ? "bg-emerald-500/20 text-emerald-400 shadow-emerald-500/30"
-                  : "bg-rose-500/20 text-rose-400 shadow-rose-500/30"
-              }`}
-            >
-              <Radio size={16} className="animate-pulse" />
-            </div>
-          </div>
-          <div>
-            <div className="text-[10px] font-mono text-cyan-400 uppercase tracking-widest">
-              Live Threat Radar
-            </div>
-            <div className="text-sm font-bold text-white flex items-center gap-1.5">
-              <span className={`w-2 h-2 rounded-full ${isSecure ? "bg-emerald-400 animate-ping" : "bg-rose-400 animate-ping"}`} />
-              <span>{isSecure ? "Perimeter Sealed" : "Vulnerability Open"}</span>
-            </div>
-            <div className="text-[11px] text-slate-400">Canary & Memory Guarded</div>
-          </div>
-        </div>
-
-        {/* Stat Card 1: Last Threat Sync */}
-        <div className="bg-white/5 p-3 rounded-2xl border border-white/10 flex flex-col justify-between">
-          <div className="text-[10px] font-mono text-slate-400 uppercase tracking-wider">
-            Last Threat Sync
-          </div>
-          <div className="text-sm font-bold text-white flex items-center justify-between mt-1">
-            <span>{threatIntel.lastUpdated}</span>
-            <span className="text-[10px] text-emerald-400 font-mono">Real-Time</span>
-          </div>
-          <div className="text-[11px] text-slate-400 truncate">SHA-256 Hash Database</div>
-        </div>
-
-        {/* Stat Card 2: Threat Intel Engine */}
-        <div className="bg-white/5 p-3 rounded-2xl border border-white/10 flex flex-col justify-between">
-          <div className="text-[10px] font-mono text-slate-400 uppercase tracking-wider">
-            Threat Intel Engine
-          </div>
-          <div className="flex items-center justify-between mt-1">
-            <span className="text-xs font-bold text-cyan-300 truncate">{threatIntel.version}</span>
-            <button
-              onClick={handleUpdateThreatDb}
-              disabled={isUpdatingIntel}
-              className="text-[10px] font-bold px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-300 border border-cyan-400/30 hover:bg-cyan-500/30 transition disabled:opacity-50"
-            >
-              {isUpdatingIntel ? "Syncing..." : "Update Now"}
-            </button>
-          </div>
-          <div className="text-[11px] text-slate-400 truncate">
-            {threatIntel.signaturesCount} Signatures • Abuse.ch
-          </div>
-        </div>
-
-        {/* Stat Card 3: Active Shields */}
-        <div className="bg-white/5 p-3 rounded-2xl border border-white/10 flex flex-col justify-between">
-          <div className="text-[10px] font-mono text-slate-400 uppercase tracking-wider">
-            Active Shields
-          </div>
-          <div className="text-sm font-bold text-white flex items-center justify-between mt-1">
-            <span className={activeShieldsCount >= 5 ? "text-emerald-400" : "text-amber-400"}>
-              {activeShieldsCount} / 6 Modules Active
-            </span>
-            <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-white/10 text-slate-300">
-              Win 11
-            </span>
-          </div>
-          <div className="text-[11px] text-slate-400 truncate">Kernel & Driver Level</div>
-        </div>
-      </div>
-
-      {/* 5-TAB NAVIGATION HEADER */}
-      <div className="px-6 border-b border-white/10 bg-slate-950 flex items-center gap-2 overflow-x-auto">
+      {/* CLEAN 3-TAB NAVIGATION HEADER (Extra tabs hidden behind Show More / Settings) */}
+      <div className="px-6 border-b border-white/10 bg-slate-950 flex items-center gap-2 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
         <button
           onClick={() => setActiveTab("overview")}
           className={`flex items-center gap-2 px-4 py-3 text-xs font-bold border-b-2 transition shrink-0 ${
-            activeTab === "overview"
+            activeTab === "overview" || activeTab === "protection" || activeTab === "firewall_usb" || activeTab === "scan_forensics"
               ? "border-cyan-400 text-cyan-300"
               : "border-transparent text-slate-400 hover:text-slate-200"
           }`}
         >
-          <Activity size={15} />
-          <span>Overview</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab("protection")}
-          className={`flex items-center gap-2 px-4 py-3 text-xs font-bold border-b-2 transition shrink-0 ${
-            activeTab === "protection"
-              ? "border-cyan-400 text-cyan-300"
-              : "border-transparent text-slate-400 hover:text-slate-200"
-          }`}
-        >
-          <Sliders size={15} />
-          <span>Protection Shields ({activeShieldsCount}/6)</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab("firewall_usb")}
-          className={`flex items-center gap-2 px-4 py-3 text-xs font-bold border-b-2 transition shrink-0 ${
-            activeTab === "firewall_usb"
-              ? "border-cyan-400 text-cyan-300"
-              : "border-transparent text-slate-400 hover:text-slate-200"
-          }`}
-        >
-          <Network size={15} />
-          <span>Firewall & USB Control</span>
-        </button>
-
-        <button
-          onClick={() => setActiveTab("scan_forensics")}
-          className={`flex items-center gap-2 px-4 py-3 text-xs font-bold border-b-2 transition shrink-0 ${
-            activeTab === "scan_forensics"
-              ? "border-cyan-400 text-cyan-300"
-              : "border-transparent text-slate-400 hover:text-slate-200"
-          }`}
-        >
-          <FolderLock size={15} />
-          <span>Scan, Forensics & Drive Unlock</span>
+          <ShieldCheck size={15} />
+          <span>{isTa ? "கண்ணோட்டம்" : "Overview"}</span>
         </button>
 
         <button
@@ -761,127 +681,184 @@ export function CyberShieldSecuritySuite({
           }`}
         >
           <Database size={15} />
-          <span>Reports & Quarantine ({quarantinedFiles.length})</span>
+          <span>
+            {isTa
+              ? `அறிக்கைகள் & தனிமைப்படுத்தல் (${quarantinedFiles.length})`
+              : `Reports & Quarantine (${quarantinedFiles.length})`}
+          </span>
+        </button>
+
+        <button
+          onClick={() => setActiveTab("settings")}
+          className={`flex items-center gap-2 px-4 py-3 text-xs font-bold border-b-2 transition shrink-0 ${
+            activeTab === "settings"
+              ? "border-cyan-400 text-cyan-300"
+              : "border-transparent text-slate-400 hover:text-slate-200"
+          }`}
+        >
+          <Zap size={15} />
+          <span>{isTa ? "அமைப்புகள்" : "Settings"}</span>
         </button>
       </div>
 
       {/* TAB CONTENT BODY */}
-      <div className="flex-1 overflow-y-auto p-6 space-y-6">
-        {/* ================= TAB 1: OVERVIEW ================= */}
+      <div className="flex-1 overflow-y-auto p-6 space-y-6 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+        {/* ================= CLEAN ANTIVIRUS OVERVIEW + SHOW MORE ================= */}
         {activeTab === "overview" && (
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
-            {/* Helper Explanation Panel */}
-            <div className="bg-white/5 border border-white/10 rounded-2xl p-5 space-y-4">
-              <div className="flex items-center gap-2 text-cyan-400 font-extrabold text-xs uppercase tracking-wider">
-                <Shield size={16} />
-                <span>Security Center Guide</span>
-              </div>
-              <p className="text-xs text-slate-300 leading-relaxed">
-                Angel CyberShield continuously guards your operating system, local code workspaces, and USB channels against malicious software, unauthorized network connections, and accidental permission lockouts.
-              </p>
-              <div className="p-3 rounded-xl bg-cyan-950/40 border border-cyan-500/20 text-[11px] text-cyan-300 space-y-1">
-                <div className="font-bold flex items-center gap-1.5">
-                  <Check size={14} />
-                  <span>தமிழ் வழிகாட்டி (Tamil Advisory)</span>
+          <div className="space-y-5">
+            <div className="p-6 rounded-3xl bg-white/[0.04] border border-white/15 flex flex-col md:flex-row items-start md:items-center justify-between gap-4">
+              <div className="flex items-start gap-4">
+                <div
+                  className={`w-14 h-14 rounded-2xl flex items-center justify-center border shrink-0 ${
+                    isSecure
+                      ? "bg-emerald-500/15 border-emerald-400/40 text-emerald-300"
+                      : "bg-amber-500/15 border-amber-400/40 text-amber-300"
+                  }`}
+                >
+                  {isSecure ? <ShieldCheck size={28} /> : <ShieldAlert size={28} />}
                 </div>
-                <p className="text-slate-300">
-                  உங்கள் கணினியின் அச்சுறுத்தல் நிலை மற்றும் பாதுகாப்பு அரண்களை இங்கு ஒரே பார்வையில் கண்காணிக்கலாம். ஏதேனும் முடக்கம் இருப்பின் Quick Fix அழுத்தவும்.
-                </p>
+                <div className="space-y-1">
+                  <h2 className="text-base font-extrabold text-white">
+                    {isSecure
+                      ? isTa
+                        ? "உங்கள் கணினி முழுமையாகப் பாதுகாக்கப்பட்டுள்ளது"
+                        : "Your Device Is Protected"
+                      : isTa
+                      ? "பாதுகாப்புச் சோதனை பரிந்துரைக்கப்படுகிறது"
+                      : "Security Check Recommended"}
+                  </h2>
+                  <p className="text-xs text-slate-300 max-w-xl">
+                    {isTa
+                      ? `${activeShieldsCount} / 6 பாதுகாப்புக் கவசங்கள் இயங்குகின்றன. நேரடி அச்சுறுத்தல் தடுப்பு மற்றும் நினைவகக் காவல் செயலில் உள்ளன.`
+                      : `${activeShieldsCount} / 6 protection shields are active. Real-time threat prevention and memory guard are running cleanly.`}
+                  </p>
+                </div>
+              </div>
+
+              <div className="flex flex-wrap items-center gap-2.5 shrink-0">
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveTab("scan_forensics");
+                    handleStartQuickScan();
+                  }}
+                  className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold text-xs transition"
+                >
+                  <Search size={14} />
+                  <span>{isTa ? "விரைவு ஸ்கேன் இயக்கு" : "Run Quick Scan"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setShowMoreOverviewDetails((v) => !v)}
+                  className="flex items-center gap-2 px-4 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-white font-bold text-xs transition"
+                >
+                  <Sliders size={14} />
+                  <span>
+                    {showMoreOverviewDetails
+                      ? isTa
+                        ? "விவரங்களை மறை"
+                        : "Hide Details"
+                      : isTa
+                      ? "மேலும் விவரங்கள் / கருவிகள்"
+                      : "Show More / Details"}
+                  </span>
+                </button>
               </div>
             </div>
 
-            {/* Two-Column Status Matrix */}
-            <div className="md:col-span-2 grid grid-cols-1 sm:grid-cols-2 gap-4">
-              <div className="p-4 rounded-2xl bg-white/5 border border-white/10 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-white flex items-center gap-2">
-                    <Activity size={16} className="text-emerald-400" />
-                    <span>Real-Time Sentry</span>
-                  </span>
-                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
-                    Active
-                  </span>
+            {/* Core Summary Cards (Clean Antivirus Overview) */}
+            <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+              <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10 space-y-1">
+                <div className="text-[10px] font-mono text-slate-400 uppercase">
+                  {isTa ? "செயலில் உள்ள கவசங்கள்" : "Active Shields"}
                 </div>
-                <p className="text-xs text-slate-400">
-                  Continuous file monitor on startup, downloads, and temp spaces.
-                </p>
+                <div className="text-sm font-extrabold text-emerald-300">
+                  {isTa ? `${activeShieldsCount} / 6 தொகுதிகள்` : `${activeShieldsCount} / 6 Modules`}
+                </div>
               </div>
-
-              <div className="p-4 rounded-2xl bg-white/5 border border-white/10 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-white flex items-center gap-2">
-                    <Radio size={16} className="text-emerald-400" />
-                    <span>Ransomware Canary Guard</span>
-                  </span>
-                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
-                    {canaryStatus?.canary_files_ok ? "Guarded" : "Checking"}
-                  </span>
+              <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10 space-y-1">
+                <div className="text-[10px] font-mono text-slate-400 uppercase">
+                  {isTa ? "அச்சுறுத்தல் தரவுத்தளம்" : "Threat Database"}
                 </div>
-                <p className="text-xs text-slate-400">
-                  Guarding Project_Angel_Tauri and ERP project trees with cryptographic tripwires.
-                </p>
+                <div className="flex items-center justify-between gap-2">
+                  <span className="text-sm font-extrabold text-cyan-300">
+                    {isTa ? `${threatIntel.signaturesCount} குறியீடுகள்` : `${threatIntel.signaturesCount} Signatures`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={handleUpdateThreatDb}
+                    disabled={isUpdatingIntel}
+                    className="px-2 py-0.5 rounded bg-cyan-500/20 text-cyan-200 text-[10px] font-bold"
+                  >
+                    {isUpdatingIntel ? (isTa ? "புதுப்பிப்பு..." : "Syncing...") : isTa ? "புதுப்பி" : "Update"}
+                  </button>
+                </div>
               </div>
-
-              <div className="p-4 rounded-2xl bg-white/5 border border-white/10 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-white flex items-center gap-2">
-                    <Flame size={16} className="text-cyan-400" />
-                    <span>Firewall & App Control</span>
-                  </span>
-                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-400/30">
-                    Monitored
-                  </span>
+              <div className="p-4 rounded-2xl bg-white/[0.04] border border-white/10 space-y-1">
+                <div className="text-[10px] font-mono text-slate-400 uppercase">
+                  {isTa ? "சுற்றுச்சுவர் நிலை" : "Perimeter Status"}
                 </div>
-                <p className="text-xs text-slate-400">
-                  Tracking {listeningPorts.length} listening ports and outbound traffic sockets.
-                </p>
-              </div>
-
-              <div className="p-4 rounded-2xl bg-white/5 border border-white/10 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-white flex items-center gap-2">
-                    <Usb size={16} className="text-cyan-400" />
-                    <span>USB Device Guard</span>
-                  </span>
-                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-cyan-500/20 text-cyan-300 border border-cyan-400/30">
-                    Protected
-                  </span>
+                <div className="text-sm font-extrabold text-white">
+                  {isSecure
+                    ? isTa
+                      ? "பாதுகாக்கப்பட்டது"
+                      : "Perimeter Sealed"
+                    : isTa
+                    ? "கவனம் தேவை"
+                    : "Attention Needed"}
                 </div>
-                <p className="text-xs text-slate-400">
-                  Autorun.inf execution blocked; Tamil voice alerts enabled on new plug-ins.
-                </p>
-              </div>
-
-              <div className="p-4 rounded-2xl bg-white/5 border border-white/10 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-white flex items-center gap-2">
-                    <ShieldCheck size={16} className="text-emerald-400" />
-                    <span>Web & Safe-Surf Shield</span>
-                  </span>
-                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
-                    Active
-                  </span>
-                </div>
-                <p className="text-xs text-slate-400">
-                  Blocks known phishing links and credential harvesting URLs locally.
-                </p>
-              </div>
-
-              <div className="p-4 rounded-2xl bg-white/5 border border-white/10 space-y-2">
-                <div className="flex items-center justify-between">
-                  <span className="text-xs font-bold text-white flex items-center gap-2">
-                    <Cpu size={16} className="text-emerald-400" />
-                    <span>Windows 11 Hardening</span>
-                  </span>
-                  <span className="text-[10px] font-mono px-2 py-0.5 rounded-full bg-emerald-500/20 text-emerald-300 border border-emerald-400/30">
-                    Score {hardeningReport?.score || 85}%
-                  </span>
-                </div>
-                <p className="text-xs text-slate-400">
-                  UAC verified, SMBv1 disabled, and defensive kernel policy confirmed.
-                </p>
               </div>
             </div>
+
+            {showMoreOverviewDetails && (
+              <div className="space-y-4 p-4 rounded-2xl bg-black/35 border border-white/10">
+                <div className="flex flex-wrap items-center gap-2 border-b border-white/10 pb-3">
+                  <button
+                    type="button"
+                    onClick={() => setOverviewDetailView("protection")}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                      overviewDetailView === "protection"
+                        ? "bg-cyan-500/20 border-cyan-400/50 text-cyan-200"
+                        : "bg-white/5 border-white/10 text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    {isTa ? `முதன்மை பாதுகாப்பு (${activeShieldsCount}/6)` : `Prime Shield (${activeShieldsCount}/6)`}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOverviewDetailView("firewall_usb")}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                      overviewDetailView === "firewall_usb"
+                        ? "bg-cyan-500/20 border-cyan-400/50 text-cyan-200"
+                        : "bg-white/5 border-white/10 text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    {isTa ? "ஃபயர்வால் • VPN • விளம்பரத் தடை" : "Firewall • VPN • Ad-Block"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setOverviewDetailView("scan_forensics")}
+                    className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition ${
+                      overviewDetailView === "scan_forensics"
+                        ? "bg-cyan-500/20 border-cyan-400/50 text-cyan-200"
+                        : "bg-white/5 border-white/10 text-slate-400 hover:text-white"
+                    }`}
+                  >
+                    {isTa ? "OS மருத்துவர் (ஸ்கேன் & தூய்மை)" : "OS Doctor (Scan, Temp & Unlock)"}
+                  </button>
+                </div>
+
+                <div className="flex justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setActiveTab(overviewDetailView)}
+                    className="px-3.5 py-1.5 rounded-xl bg-cyan-500/20 border border-cyan-400/40 text-cyan-200 text-xs font-bold"
+                  >
+                    {isTa ? "முழுப் பலகையைத் திற →" : "Open Full Panel →"}
+                  </button>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -972,7 +949,7 @@ export function CyberShieldSecuritySuite({
                                 : "bg-slate-700 text-slate-400 border border-slate-600"
                             }`}
                           >
-                            {isOn ? "Active" : "Disabled"}
+                            {isOn ? (isTa ? "செயலில்" : "Active") : (isTa ? "நிறுத்தம்" : "Disabled")}
                           </span>
                         </div>
                         <p className="text-xs text-slate-400">{desc}</p>
@@ -995,11 +972,150 @@ export function CyberShieldSecuritySuite({
                 );
               })}
             </div>
+
+            <div className="md:col-span-2 flex justify-end pt-2">
+              <button
+                onClick={() => {
+                  setActiveTab("scan_forensics");
+                  handleStartQuickScan();
+                }}
+                className="flex items-center gap-2 px-4 py-2 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 font-bold text-xs transition"
+              >
+                <Search size={14} />
+                <span>{isTa ? "விரைவு ஸ்கேன் இயக்கு" : "Run Quick Scan"}</span>
+              </button>
+            </div>
           </div>
         )}
 
-        {/* ================= TAB 3: FIREWALL & USB CONTROL ================= */}
+        {/* ================= TAB 3: FIREWALL, VPN & AD-BLOCK ================= */}
         {activeTab === "firewall_usb" && (
+          <div className="space-y-6">
+            <div className="flex flex-wrap items-center justify-between gap-3 p-4 rounded-2xl bg-white/5 border border-white/10">
+              <div className="text-xs text-slate-300">
+                {isTa
+                  ? "ஃபயர்வால், கம்பியில்லா வலை ஆலோசகர், பல்-நாட்டு மெய்நிகர் வலை & விளம்பரத் தடை கட்டுப்பாடுகள்"
+                  : "Firewall, Wi-Fi Port Advisor, Multi-Country VPN & Ad-Block Controls"}
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  onClick={() => refreshAllStatus()}
+                  className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-cyan-200 font-bold text-xs border border-cyan-400/30 transition"
+                >
+                  <Wifi size={13} />
+                  <span>{isTa ? "கம்பியில்லா வலை ஆலோசகர்" : "Wi-Fi & Port Advisor"}</span>
+                </button>
+                <button
+                  onClick={handleQuickFixAll}
+                  disabled={isHardening}
+                  className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-500 text-slate-950 font-extrabold text-xs transition disabled:opacity-50"
+                >
+                  <Sparkles size={13} />
+                  <span>{isHardening ? (isTa ? "சரிசெய்கிறது..." : "Securing...") : isTa ? "அனைத்தையும் சரிசெய்" : "Quick Fix All"}</span>
+                </button>
+              </div>
+            </div>
+
+            {/* Multi-Country VPN & Ad-Block */}
+            <div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
+              <div className="p-4 rounded-2xl bg-white/5 border border-white/10 space-y-3">
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-white flex items-center gap-2">
+                    <Globe size={15} className="text-cyan-400" />
+                    <span>{isTa ? "அனைத்து நாட்டு VPN சுவிட்சர்" : "All-Country VPN Switcher"}</span>
+                  </span>
+                  <span className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold ${cyberState.tunnelActive ? "bg-emerald-500/20 text-emerald-300" : "bg-slate-800 text-slate-400"}`}>
+                    {cyberState.tunnelActive ? (isTa ? "இணைக்கப்பட்டது" : "ACTIVE") : (isTa ? "தயார்" : "STANDBY")}
+                  </span>
+                </div>
+                <div className="grid grid-cols-4 sm:grid-cols-6 gap-1.5">
+                  {VPN_COUNTRIES.slice(0, 12).map((c) => (
+                    <button
+                      key={c.code}
+                      type="button"
+                      onClick={() => {
+                        const next = { ...cyberState, selectedCountry: c.code as VpnCountryCode };
+                        setCyberState(next);
+                        saveCybersecurityState(next);
+                      }}
+                      className={`p-1.5 rounded-xl border text-center text-[10px] transition ${
+                        cyberState.selectedCountry === c.code
+                          ? "bg-cyan-500/20 border-cyan-400 text-cyan-100"
+                          : "bg-black/30 border-white/10 text-slate-300"
+                      }`}
+                    >
+                      <div>{c.flag}</div>
+                      <div className="truncate font-bold">{isTa ? c.nameTa : c.code}</div>
+                    </button>
+                  ))}
+                </div>
+                <div className="flex gap-2">
+                  <input
+                    type="text"
+                    placeholder={isTa ? "உண்மையான VPN Endpoint URL" : "Real VPN Endpoint / Profile URL"}
+                    value={cyberState.configuredEndpoint}
+                    onChange={(e) => {
+                      const next = { ...cyberState, configuredEndpoint: e.target.value };
+                      setCyberState(next);
+                      saveCybersecurityState(next);
+                    }}
+                    className="flex-1 px-3 py-1.5 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => setCyberState(toggleVpnTunnel(cyberState, !cyberState.tunnelActive))}
+                    className="px-3 py-1.5 rounded-xl bg-cyan-500/20 border border-cyan-400/40 text-cyan-200 text-xs font-bold"
+                  >
+                    {cyberState.tunnelActive ? (isTa ? "துண்டி" : "Disconnect") : (isTa ? "இணை" : "Connect")}
+                  </button>
+                </div>
+                <div className="text-[11px] text-cyan-200 bg-black/40 p-2 rounded-xl border border-white/5">
+                  {isTa ? cyberState.lastStatusTa : cyberState.lastStatusEn}
+                </div>
+              </div>
+
+              <div className="p-4 rounded-2xl bg-white/5 border border-white/10 space-y-3">
+                <div className="text-xs font-bold text-white flex items-center gap-2">
+                  <ShieldAlert size={15} className="text-emerald-400" />
+                  <span>{isTa ? "விளம்பரத் தடை & கண்காணிப்புக் கவசம்" : "Ad-Block & Tracker Shield"}</span>
+                </div>
+                <div className="grid grid-cols-2 gap-2">
+                  {(
+                    [
+                      { key: "system", ta: "கணினி (System)", en: "System" },
+                      { key: "mobile", ta: "கைபேசி (Mobile)", en: "Mobile" },
+                      { key: "chrome", ta: "Chrome", en: "Chrome" },
+                      { key: "firefox", ta: "Firefox", en: "Firefox" },
+                    ] as const
+                  ).map((t) => {
+                    const on = cyberState.adBlockTargets[t.key];
+                    return (
+                      <button
+                        key={t.key}
+                        type="button"
+                        onClick={() => {
+                          const next = {
+                            ...cyberState,
+                            adBlockTargets: { ...cyberState.adBlockTargets, [t.key]: !on },
+                          };
+                          setCyberState(next);
+                          saveCybersecurityState(next);
+                        }}
+                        className={`p-2.5 rounded-xl border text-left text-xs transition ${
+                          on
+                            ? "bg-emerald-500/15 border-emerald-400/50 text-emerald-100"
+                            : "bg-black/30 border-white/10 text-slate-400"
+                        }`}
+                      >
+                        <div className="font-bold">{isTa ? t.ta : t.en}</div>
+                        <div className="text-[10px]">{on ? (isTa ? "செயலில்" : "Active") : (isTa ? "நிறுத்தம்" : "Paused")}</div>
+                      </button>
+                    );
+                  })}
+                </div>
+              </div>
+            </div>
+
           <div className="grid grid-cols-1 md:grid-cols-3 gap-6">
             <div className="bg-white/5 border border-white/10 rounded-2xl p-5 space-y-4">
               <div className="flex items-center gap-2 text-cyan-400 font-extrabold text-xs uppercase tracking-wider">
@@ -1141,6 +1257,7 @@ export function CyberShieldSecuritySuite({
               </div>
             </div>
           </div>
+          </div>
         )}
 
         {/* ================= TAB 4: SCAN, FORENSICS & DRIVE UNLOCK ================= */}
@@ -1161,21 +1278,32 @@ export function CyberShieldSecuritySuite({
                 Did a folder or external drive get locked with <i>"Access Denied"</i>, Read-Only, or corrupted permissions? Enter the target path below to automatically clear lock attributes, restore local ownership, and grant full Read/Write permissions.
               </p>
 
-              <div className="flex items-center gap-3">
+              <div className="flex flex-wrap items-center gap-2.5">
                 <input
                   type="text"
-                  placeholder="e.g. D:\ or E:\MyLockedFolder or C:\Users\Public\Downloads\Locked"
+                  placeholder={isTa ? "எ.கா. D:\\ அல்லது C:\\Users\\Public\\LockedFolder" : "e.g. D:\\ or E:\\MyLockedFolder"}
                   value={rectifierPath}
                   onChange={(e) => setRectifierPath(e.target.value)}
-                  className="flex-1 px-4 py-2.5 rounded-xl bg-black/60 border border-white/10 text-xs text-white focus:outline-none focus:border-cyan-400 font-mono"
+                  className="flex-1 min-w-[200px] px-4 py-2.5 rounded-xl bg-black/60 border border-white/10 text-xs text-white focus:outline-none focus:border-cyan-400 font-mono"
                 />
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const picked = await pickFolderPath();
+                    if (picked) setRectifierPath(picked);
+                  }}
+                  className="flex items-center gap-1.5 px-3.5 py-2.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-bold text-white shrink-0 transition"
+                >
+                  <FolderOpen size={14} className="text-cyan-300" />
+                  <span>{isTa ? "கோப்புறை தேர்வு" : "Pick Folder"}</span>
+                </button>
                 <button
                   onClick={handleUnlockAndRepair}
                   disabled={isRectifying || !rectifierPath.trim()}
                   className="flex items-center gap-2 px-5 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs transition disabled:opacity-50 shrink-0 shadow-lg shadow-cyan-500/20"
                 >
                   <Unlock size={14} />
-                  <span>{isRectifying ? "Unlocking..." : "Unlock & Repair Access"}</span>
+                  <span>{isRectifying ? (isTa ? "திறக்கிறது..." : "Unlocking...") : (isTa ? "அனுமதியைச் சரிசெய்" : "Unlock & Repair Access")}</span>
                 </button>
               </div>
 
@@ -1308,6 +1436,137 @@ export function CyberShieldSecuritySuite({
                 </div>
               )}
             </div>
+
+            {/* OS Doctor Expansion: Temp Cleaner, Registry Check & Uninstall Cleanup */}
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+              {/* Temp Files Cleaner */}
+              <div className="p-4 rounded-2xl bg-white/5 border border-white/10 space-y-3">
+                <div className="text-xs font-bold text-white flex items-center gap-2">
+                  <Trash2 size={15} className="text-cyan-400" />
+                  <span>{isTa ? "Temp கோப்புகள் தூய்மை" : "Temp Files Cleaner"}</span>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  {isTa
+                    ? "உலாவி (Chrome/Firefox) மற்றும் Windows Temp கோப்புகளை முன்னோட்டத்துடன் சுத்தம் செய்யும்."
+                    : "Preview and clean Browser caches and Windows System temp directories."}
+                </p>
+                <div className="flex flex-wrap gap-2">
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const prev = await runTempCleanerPreview();
+                      setTempPreview(prev);
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-white/10 text-xs font-bold text-white"
+                  >
+                    {isTa ? "முன்னோட்டம்" : "Preview"}
+                  </button>
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const res = await executeApprovedTempCleanup(
+                        { windowsTemp: true, browserTemp: true },
+                        tempApprove
+                      );
+                      setTempStatusMsg(isTa ? res.messageTa : res.messageEn);
+                    }}
+                    className="px-3 py-1.5 rounded-xl bg-cyan-500/20 border border-cyan-400/40 text-xs font-bold text-cyan-200"
+                  >
+                    {isTa ? "தூய்மை செய்" : "Clean Temp"}
+                  </button>
+                </div>
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={tempApprove}
+                    onChange={(e) => setTempApprove(e.target.checked)}
+                  />
+                  <span>{isTa ? "Action Approval ஒப்புதல்" : "Approve cleanup action"}</span>
+                </label>
+                {tempPreview && (
+                  <div className="text-[10px] font-mono text-cyan-200">
+                    {tempPreview.estimatedMb} MB ({tempPreview.targets.join(", ")})
+                  </div>
+                )}
+                {tempStatusMsg && <div className="text-[11px] text-emerald-300">{tempStatusMsg}</div>}
+              </div>
+
+              {/* Registry Health Check */}
+              <div className="p-4 rounded-2xl bg-white/5 border border-white/10 space-y-3">
+                <div className="text-xs font-bold text-white flex items-center gap-2">
+                  <Activity size={15} className="text-emerald-400" />
+                  <span>{isTa ? "Registry ஆரோக்கியச் சோதனை" : "Registry Health Check"}</span>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  {isTa
+                    ? "பாதுகாப்பான Read-Only Startup & Orphan Registry சோதனை (மாற்றத்திற்கு முன் அனுமதி தேவை)."
+                    : "Safe read-only Startup & Orphan Registry scan before any fix."}
+                </p>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await runRegistryHealthScan();
+                    setRegistryStatusMsg(isTa ? res.summaryTa : res.summaryEn);
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-emerald-500/20 border border-emerald-400/40 text-xs font-bold text-emerald-200"
+                >
+                  {isTa ? "சோதனை இயக்கு" : "Run Registry Scan"}
+                </button>
+                {registryStatusMsg && <div className="text-[11px] text-emerald-300">{registryStatusMsg}</div>}
+              </div>
+
+              {/* Uninstall & Leftover Cleanup (Project Safe-List) */}
+              <div className="p-4 rounded-2xl bg-white/5 border border-white/10 space-y-3">
+                <div className="text-xs font-bold text-white flex items-center gap-2">
+                  <ShieldCheck size={15} className="text-amber-400" />
+                  <span>{isTa ? "Uninstall மீதமுள்ள கோப்புகள்" : "Uninstall & Leftover Cleanup"}</span>
+                </div>
+                <p className="text-[11px] text-slate-400">
+                  {isTa
+                    ? "Project Safe-List (Project_Angel_Tauri, Grace Church OS, Billing) பாதுகாக்கப்படும்."
+                    : "Protected by Project Safe-List so active workspaces are never deleted."}
+                </p>
+                <div className="flex gap-1.5">
+                  <input
+                    type="text"
+                    placeholder={isTa ? "கோப்புறை பாதை..." : "Leftover folder path..."}
+                    value={uninstallPath}
+                    onChange={(e) => setUninstallPath(e.target.value)}
+                    className="flex-1 px-2.5 py-1.5 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-white"
+                  />
+                  <button
+                    type="button"
+                    onClick={async () => {
+                      const picked = await pickFolderPath();
+                      if (picked) setUninstallPath(picked);
+                    }}
+                    className="px-2.5 py-1.5 rounded-xl bg-white/10 text-xs text-white"
+                    title={isTa ? "கோப்புறை தேர்வு" : "Pick folder"}
+                  >
+                    <FolderOpen size={13} />
+                  </button>
+                </div>
+                <label className="flex items-center gap-1.5 text-[11px] text-slate-300 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={uninstallApprove}
+                    onChange={(e) => setUninstallApprove(e.target.checked)}
+                  />
+                  <span>{isTa ? "Action Approval ஒப்புதல்" : "Approve leftover cleanup"}</span>
+                </label>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await executeUninstallLeftoverCleanup(uninstallPath, uninstallApprove);
+                    setUninstallStatusMsg(isTa ? res.messageTa : res.messageEn);
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-amber-500/20 border border-amber-400/40 text-xs font-bold text-amber-200"
+                >
+                  {isTa ? "சரிபார்த்து சுத்தம் செய்" : "Verify & Clean Leftovers"}
+                </button>
+                {uninstallStatusMsg && <div className="text-[11px] text-cyan-200">{uninstallStatusMsg}</div>}
+              </div>
+            </div>
           </div>
         )}
 
@@ -1319,14 +1578,17 @@ export function CyberShieldSecuritySuite({
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2 text-sm font-bold text-white">
                   <Lock size={16} className="text-cyan-400" />
-                  <span>Quarantine Vault</span>
+                  <span>{isTa ? "தனிமைப்படுத்தல் பெட்டகம்" : "Quarantine Vault"}</span>
                 </div>
                 <span className="text-[10px] font-mono px-2 py-0.5 rounded bg-white/10 text-slate-300">
-                  {quarantinedFiles.length} Isolated
+                  {isTa ? `${quarantinedFiles.length} தனிமைப்படுத்தப்பட்டது` : `${quarantinedFiles.length} Isolated`}
                 </span>
               </div>
               <p className="text-xs text-slate-400">
-                Isolated files locked in encrypted container: <code className="text-cyan-300">%USERPROFILE%\Downloads\Angel_Quarantine\</code>.
+                {isTa
+                  ? "தனிமைப்படுத்தப்பட்ட கோப்புகள் பாதுகாக்கப்பட்ட கோப்புறையில் பூட்டப்பட்டுள்ளன:"
+                  : "Isolated files locked in encrypted container:"}{" "}
+                <code className="text-cyan-300">%USERPROFILE%\Downloads\Angel_Quarantine\</code>.
               </p>
 
               {quarantinedFiles.length > 0 ? (
@@ -1349,14 +1611,14 @@ export function CyberShieldSecuritySuite({
                           className="flex items-center gap-1 px-2.5 py-1 rounded bg-white/10 hover:bg-white/20 text-slate-300 text-[10px] transition"
                         >
                           <RotateCcw size={12} />
-                          <span>Restore</span>
+                          <span>{isTa ? "மீட்டெடு" : "Restore"}</span>
                         </button>
                         <button
                           onClick={() => handleDeleteQuarantine(file.id)}
                           className="flex items-center gap-1 px-2.5 py-1 rounded bg-rose-500/20 hover:bg-rose-500/30 text-rose-300 border border-rose-500/30 text-[10px] transition"
                         >
                           <Trash2 size={12} />
-                          <span>Delete Permanently</span>
+                          <span>{isTa ? "நிரந்தரமாக நீக்கு" : "Delete Permanently"}</span>
                         </button>
                       </div>
                     </div>
@@ -1364,7 +1626,7 @@ export function CyberShieldSecuritySuite({
                 </div>
               ) : (
                 <div className="p-8 text-center text-xs text-slate-500 border border-dashed border-white/10 rounded-xl">
-                  Quarantine vault is currently clean.
+                  {isTa ? "தனிமைப்படுத்தல் பெட்டகம் தற்போது சுத்தமாக உள்ளது." : "Quarantine vault is currently clean."}
                 </div>
               )}
             </div>
@@ -1374,17 +1636,17 @@ export function CyberShieldSecuritySuite({
               <div className="flex items-center justify-between">
                 <div className="flex items-center gap-2 text-sm font-bold text-white">
                   <Activity size={16} className="text-cyan-400" />
-                  <span>Security History Log</span>
+                  <span>{isTa ? "பாதுகாப்பு வரலாற்றுப் பதிவு" : "Security History Log"}</span>
                 </div>
                 <button
                   onClick={() => setHistoryLogs([])}
                   className="text-[10px] text-slate-400 hover:text-white transition"
                 >
-                  Clear History
+                  {isTa ? "வரலாற்றை அழி" : "Clear History"}
                 </button>
               </div>
 
-              <div className="space-y-2 max-h-80 overflow-y-auto pr-1">
+              <div className="space-y-2 max-h-80 overflow-y-auto pr-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                 {historyLogs.map((log) => (
                   <div
                     key={log.id}
@@ -1412,55 +1674,148 @@ export function CyberShieldSecuritySuite({
             </div>
           </div>
         )}
+
+        {/* ================= TAB 5: SETTINGS & HARDENING ================= */}
+        {activeTab === "settings" && (
+          <div className="space-y-4">
+            <div className="flex flex-wrap items-center gap-2 p-3.5 rounded-2xl bg-white/5 border border-white/10">
+              <span className="text-xs font-bold text-slate-300 mr-2">
+                {isTa ? "விரிவான பாதுகாப்புப் பிரிவுகள்:" : "Advanced Modules:"}
+              </span>
+              <button
+                type="button"
+                onClick={() => setActiveTab("protection")}
+                className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold text-cyan-200"
+              >
+                {isTa ? `முதன்மைக் கவசங்கள் (${activeShieldsCount}/6)` : `Prime Shield (${activeShieldsCount}/6)`}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab("firewall_usb")}
+                className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold text-cyan-200"
+              >
+                {isTa ? "ஃபயர்வால் • மெய்நிகர் வலை • விளம்பரத் தடை" : "Firewall • VPN • Ad-Block"}
+              </button>
+              <button
+                type="button"
+                onClick={() => setActiveTab("scan_forensics")}
+                className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 text-xs font-bold text-cyan-200"
+              >
+                {isTa ? "கணினி மருத்துவர் (ஸ்கேன் & தூய்மை)" : "OS Doctor (Scan, Temp & Unlock)"}
+              </button>
+            </div>
+
+          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+            {/* One-Click Harden Windows & Restore Snapshot */}
+            <div className="p-5 rounded-2xl bg-white/5 border border-white/10 space-y-3">
+              <div className="text-xs font-bold text-white flex items-center gap-2">
+                <Zap size={15} className="text-cyan-400" />
+                <span>{isTa ? "விண்டோஸ் பாதுகாப்பு உறுதிப்படுத்தல் & மீட்டமைப்பு" : "Windows Hardening & Restore Snapshot"}</span>
+              </div>
+              <div className="flex flex-wrap gap-2">
+                <button
+                  type="button"
+                  onClick={handleQuickFixAll}
+                  disabled={isHardening}
+                  className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs transition disabled:opacity-50"
+                >
+                  <Zap size={13} />
+                  <span>{isTa ? "ஒரே கிளிக்கில் விண்டோஸ் பாதுகாப்பு" : "One-Click Harden Windows"}</span>
+                </button>
+                <button
+                  type="button"
+                  onClick={async () => {
+                    const res = await createRestoreSnapshot("CyberShield Pre-Cleanup");
+                    setSnapshotStatusMsg(isTa ? res.messageTa : res.messageEn);
+                  }}
+                  className="flex items-center gap-1.5 px-4 py-2 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-bold text-white"
+                >
+                  <RotateCcw size={13} />
+                  <span>{isTa ? "மீட்டமைப்புப் புள்ளி சேமி" : "Save Restore / Undo Snapshot"}</span>
+                </button>
+              </div>
+              {snapshotStatusMsg && <div className="text-[11px] text-emerald-300">{snapshotStatusMsg}</div>}
+
+              <label className="flex items-center justify-between pt-2 border-t border-white/10 text-xs text-slate-200 cursor-pointer">
+                <span>
+                  {isTa
+                    ? "அமைதி / கவனப் பயன்முறை (நிரலாக்கம் மற்றும் சோதனை அமர்வுகள்)"
+                    : "Silent / Focus Mode (Coding & Super Admin / Trial)"}
+                </span>
+                <input
+                  type="checkbox"
+                  checked={cyberState.silentFocusMode}
+                  onChange={(e) => {
+                    const next = { ...cyberState, silentFocusMode: e.target.checked };
+                    setCyberState(next);
+                    saveCybersecurityState(next);
+                  }}
+                />
+              </label>
+            </div>
+
+            {/* Suspicious Link / File Risk Check & Startup Impact */}
+            <div className="p-5 rounded-2xl bg-white/5 border border-white/10 space-y-3">
+              <div className="text-xs font-bold text-white flex items-center gap-2">
+                <Link2 size={15} className="text-amber-400" />
+                <span>{isTa ? "சந்தேக இணைப்பு / கோப்பு ஆபத்துச் சோதனை" : "Suspicious Link / File Risk Check"}</span>
+              </div>
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  placeholder={isTa ? "URL அல்லது கோப்புப் பாதை..." : "Paste URL or file path..."}
+                  value={linkCheckInput}
+                  onChange={(e) => setLinkCheckInput(e.target.value)}
+                  className="flex-1 px-3 py-1.5 rounded-xl bg-black/50 border border-white/15 text-xs font-mono text-white"
+                />
+                <button
+                  type="button"
+                  onClick={() => {
+                    const res = checkSuspiciousLinkOrFile(linkCheckInput);
+                    setLinkCheckMsg(isTa ? res.messageTa : res.messageEn);
+                  }}
+                  className="px-3 py-1.5 rounded-xl bg-amber-500/20 border border-amber-400/40 text-xs font-bold text-amber-200"
+                >
+                  {isTa ? "சோதி" : "Inspect"}
+                </button>
+              </div>
+              {linkCheckMsg && <div className="text-[11px] text-cyan-200">{linkCheckMsg}</div>}
+
+              <div className="pt-2 border-t border-white/10 space-y-1.5">
+                <div className="text-[11px] font-bold text-slate-300">
+                  {isTa ? "Startup தாக்கப் பார்வை (Startup Impact)" : "Startup Impact Visibility"}
+                </div>
+                {getStartupImpactItems().map((item) => (
+                  <div key={item.name} className="flex items-center justify-between text-[11px] bg-black/30 px-2.5 py-1.5 rounded-lg">
+                    <span className="text-slate-200">{item.name}</span>
+                    <span className="font-mono text-emerald-300">{item.impact} • {item.status}</span>
+                  </div>
+                ))}
+              </div>
+            </div>
+          </div>
+          </div>
+        )}
       </div>
 
-      {/* PERSISTENT BOTTOM QUICK-ACTION DOCK */}
-      <div className="px-6 py-3.5 bg-slate-950 border-t border-white/10 flex items-center justify-between flex-wrap gap-3">
+      {/* CLEAN FOOTER BAR */}
+      <div className="px-6 py-3 bg-slate-950 border-t border-white/10 flex items-center justify-between flex-wrap gap-3">
         <div className="flex items-center gap-2 text-xs text-slate-400">
           <Shield size={14} className="text-cyan-400" />
-          <span>Angel AI CyberShield v2026.11 Sovereign Edition</span>
+          <span>
+            {isTa
+              ? "ஏஞ்சல் பாதுகாப்பு மையம் • மூலக் கோப்புகள் படிக்க மட்டும் • கண்காணிப்பு இல்லை"
+              : "Angel AI CyberShield • Zero-Python • raw_read_only: true • telemetry: false"}
+          </span>
         </div>
-
-        <div className="flex items-center gap-2.5">
-          <button
-            onClick={() => {
-              setActiveTab("firewall_usb");
-              refreshAllStatus();
-            }}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white font-semibold text-xs border border-white/10 transition"
-          >
-            <Wifi size={13} className="text-cyan-400" />
-            <span>Wi-Fi & Port Advisor</span>
-          </button>
-
-          <button
-            onClick={() => {
-              setActiveTab("scan_forensics");
-              handleStartQuickScan();
-            }}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white font-semibold text-xs border border-white/10 transition"
-          >
-            <Search size={13} className="text-emerald-400" />
-            <span>Run Quick Scan</span>
-          </button>
-
-          <button
-            onClick={handleUpdateThreatDb}
-            disabled={isUpdatingIntel}
-            className="flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/5 hover:bg-white/10 text-slate-300 hover:text-white font-semibold text-xs border border-white/10 transition disabled:opacity-50"
-          >
-            <RefreshCw size={13} className={isUpdatingIntel ? "animate-spin text-cyan-400" : "text-cyan-400"} />
-            <span>Update Threat DB</span>
-          </button>
-
-          <button
-            onClick={handleQuickFixAll}
-            disabled={isHardening}
-            className="flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs transition shadow-lg shadow-cyan-500/20 disabled:opacity-50"
-          >
-            <Zap size={13} />
-            <span>One-Click Harden Windows</span>
-          </button>
+        <div className="text-[11px] font-mono text-slate-400">
+          {cyberState.silentFocusMode
+            ? isTa
+              ? "அமைதிப் பயன்முறை: இயக்கம்"
+              : "Silent / Focus Mode: ON"
+            : isTa
+            ? "நேரடி பாதுகாப்பு: இயக்கம்"
+            : "Live Guard: Active"}
         </div>
       </div>
     </div>

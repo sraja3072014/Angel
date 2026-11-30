@@ -39,6 +39,81 @@ export interface EndpointHealthResult {
 }
 
 const MODEL_ROUTING_STORAGE_KEY = "angel_model_routing_v1";
+const CUSTOM_PROVIDER_CARDS_KEY = "angel_custom_provider_cards_v1";
+const MAX_OFFLINE_COMBO_CYCLES = 3;
+
+export type CustomProviderTier = "Custom" | "Free-Tier" | "Local Gateway";
+export type CustomProviderScope =
+  | "team_offline"
+  | "research_offline"
+  | "checker_security_offline"
+  | "manual_escalation";
+
+export interface AngelCustomProviderCard {
+  id: string;
+  name: string;
+  tier: CustomProviderTier;
+  baseUrl: string;
+  modelId: string;
+  apiKey: string;
+  targetScope: CustomProviderScope;
+  active: boolean;
+}
+
+export function loadCustomProviderCards(): AngelCustomProviderCard[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_PROVIDER_CARDS_KEY);
+    if (!raw) {
+      return [
+        {
+          id: "local-gateway-20128",
+          name: "Local OpenAI Gateway",
+          tier: "Local Gateway",
+          baseUrl: "http://localhost:20128/v1",
+          modelId: "Auto",
+          apiKey: "",
+          targetScope: "team_offline",
+          active: false,
+        },
+      ];
+    }
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomProviderCards(cards: AngelCustomProviderCard[]): void {
+  localStorage.setItem(CUSTOM_PROVIDER_CARDS_KEY, JSON.stringify(cards));
+  window.dispatchEvent(new CustomEvent("angel-custom-providers-updated", { detail: cards }));
+}
+
+export function activateCustomProviderCard(cardId: string): AngelCustomProviderCard[] {
+  const cards = loadCustomProviderCards();
+  const target = cards.find((c) => c.id === cardId);
+  if (!target) return cards;
+
+  const updated = cards.map((c) =>
+    c.targetScope === target.targetScope
+      ? { ...c, active: c.id === cardId }
+      : c
+  );
+  saveCustomProviderCards(updated);
+
+  if (target.targetScope !== "manual_escalation") {
+    const routing = loadModelRoutingConfig();
+    routing[target.targetScope] = {
+      mode: "offline",
+      providerType: "openai_compatible",
+      baseUrl: target.baseUrl.trim(),
+      apiKey: target.apiKey.trim(),
+      modelName: target.modelId.trim() || "Auto",
+    };
+    saveModelRoutingConfig(routing);
+  }
+  return updated;
+}
 
 function getDefaultOllamaBaseUrl(): string {
   const providers = loadAIProviders();
@@ -122,6 +197,30 @@ export function saveModelRoutingConfig(cfg: AngelModelRoutingConfig): void {
   window.dispatchEvent(new CustomEvent("angel-model-routing-updated", { detail: cfg }));
 }
 
+export function syncMainAngelSelectionToRouting(providerId: string, modelId: string): void {
+  const cfg = loadModelRoutingConfig();
+  const providers = loadAIProviders();
+  const prov = providers.find((p) => p.id === providerId);
+  const isOffline = prov?.category === "local" || providerId === "ollama" || providerId === "local_lmstudio";
+  const normalizedModel =
+    !modelId || modelId === "auto" || modelId === "auto-smart" || modelId === "Auto"
+      ? "Auto"
+      : modelId;
+
+  cfg.main_angel_online = {
+    ...cfg.main_angel_online,
+    mode: isOffline ? "offline" : "online",
+    providerType: isOffline ? "ollama" : prov?.id === "gemini" || prov?.id === "antigravity" || providerId === "auto" ? "gemini" : "openai_compatible",
+    baseUrl: isOffline
+      ? prov?.endpoint || getDefaultOllamaBaseUrl()
+      : prov?.endpoint && prov.endpoint.startsWith("http")
+      ? prov.endpoint
+      : "https://generativelanguage.googleapis.com",
+    modelName: normalizedModel,
+  };
+  saveModelRoutingConfig(cfg);
+}
+
 async function callOllamaGenerate(baseUrl: string, model: string, prompt: string): Promise<string> {
   const base = baseUrl.replace(/\/+$/, "");
   let chosenModel = model;
@@ -179,10 +278,14 @@ async function callOpenAICompatible(
 async function runOnlineAutoFailover(
   prompt: string,
   preferredModel: string,
-  brain: CloudBrainService
+  brain: CloudBrainService,
+  systemInstructionOverride?: string
 ): Promise<string> {
   try {
-    return await brain.askGemini(prompt);
+    return await brain.askGemini(prompt, {
+      skipCache: Boolean(systemInstructionOverride),
+      systemInstructionOverride,
+    });
   } catch (primaryErr) {
     // Cycle across any other configured online OpenAI-compatible providers (e.g., Groq, OpenAI, DeepSeek)
     const providers = loadAIProviders().filter(
@@ -207,48 +310,77 @@ async function runOnlineAutoFailover(
 
 async function runOfflineAutoFailover(
   prompt: string,
-  cfg: RouteEndpointConfig
+  cfg: RouteEndpointConfig,
+  role?: BrainRouteRole
 ): Promise<string> {
   const providers = loadAIProviders();
   const ollama = providers.find((p) => p.id === "ollama");
   const freeLlm = providers.find((p) => p.id === "freellmapi");
-
-  const attempts: Array<() => Promise<string>> = [];
-  if (cfg.providerType === "openai_compatible") {
-    attempts.push(() => callOpenAICompatible(cfg.baseUrl, cfg.modelName, cfg.apiKey, prompt));
-  }
-  attempts.push(() =>
-    callOllamaGenerate(cfg.baseUrl || ollama?.endpoint || "http://127.0.0.1:11434", cfg.modelName, prompt)
+  const customCards = loadCustomProviderCards().filter(
+    (c) => c.active && c.baseUrl.trim() && (!role || c.targetScope === role)
   );
-  if (freeLlm?.endpoint) {
-    attempts.push(() =>
-      callOpenAICompatible(freeLlm.endpoint, cfg.modelName === "Auto" ? freeLlm.defaultModel : cfg.modelName, freeLlm.apiKey, prompt)
+
+  const attempts: Array<{ key: string; fn: () => Promise<string> }> = [];
+  const pushAttempt = (key: string, fn: () => Promise<string>) => {
+    if (!attempts.some((a) => a.key === key)) {
+      attempts.push({ key, fn });
+    }
+  };
+
+  if (cfg.providerType === "openai_compatible" && cfg.baseUrl.trim()) {
+    pushAttempt(`oai:${cfg.baseUrl}:${cfg.modelName}`, () =>
+      callOpenAICompatible(cfg.baseUrl, cfg.modelName, cfg.apiKey, prompt)
     );
   }
 
+  for (const card of customCards) {
+    pushAttempt(`card:${card.baseUrl}:${card.modelId}`, () =>
+      callOpenAICompatible(card.baseUrl, card.modelId || "Auto", card.apiKey || "", prompt)
+    );
+  }
+
+  const ollamaUrl = cfg.providerType === "ollama" && cfg.baseUrl.trim()
+    ? cfg.baseUrl
+    : ollama?.endpoint || "http://127.0.0.1:11434";
+  pushAttempt(`ollama:${ollamaUrl}:${cfg.modelName}`, () =>
+    callOllamaGenerate(ollamaUrl, cfg.modelName, prompt)
+  );
+
+  if (freeLlm?.endpoint) {
+    const freeModel = cfg.modelName === "Auto" ? freeLlm.defaultModel : cfg.modelName;
+    pushAttempt(`free:${freeLlm.endpoint}:${freeModel}`, () =>
+      callOpenAICompatible(freeLlm.endpoint, freeModel, freeLlm.apiKey, prompt)
+    );
+  }
+
+  // Bounded Combo / Fallback & Loop Protection (max 3 cycles)
+  const bounded = attempts.slice(0, MAX_OFFLINE_COMBO_CYCLES);
   let lastErr: unknown = null;
-  for (const fn of attempts) {
+  for (const item of bounded) {
     try {
-      return await fn();
+      return await item.fn();
     } catch (e) {
       lastErr = e;
     }
   }
-  throw lastErr instanceof Error ? lastErr : new Error("Offline engines unreachable");
+  throw lastErr instanceof Error
+    ? lastErr
+    : new Error("ஆஃப்லைன் மூளை இணைப்புகள் எதுவும் பதிலளிக்கவில்லை (max 3 cycles exhausted)");
 }
 
 export async function askRoutedBrain(
-  role: BrainRouteRole,
+  role: BrainRouteRole | "checker_offline",
   prompt: string,
   brain: CloudBrainService,
-  options?: { allowOnlineEscalation?: boolean }
+  options?: { allowOnlineEscalation?: boolean; systemInstructionOverride?: string }
 ): Promise<RoutedBrainResult> {
   const routing = loadModelRoutingConfig();
-  const endpointCfg = routing[role];
+  const normalizedRole: BrainRouteRole = role === "checker_offline" ? "checker_security_offline" : role;
+  const endpointCfg = routing[normalizedRole];
 
   // Main Angel AI -> Online Brain Only (with smart Auto failover across configured keys/models)
-  if (role === "main_angel_online" || endpointCfg.mode === "online") {
-    if (role !== "main_angel_online" && !options?.allowOnlineEscalation) {
+  if (normalizedRole === "main_angel_online" || endpointCfg.mode === "online") {
+    if (normalizedRole !== "main_angel_online" && !options?.allowOnlineEscalation) {
       return {
         ok: false,
         text: "",
@@ -258,22 +390,35 @@ export async function askRoutedBrain(
           "இந்தப் பணிக்கு ஆன்லைன் AI ஒதுக்கீடு (quota) பாதுகாக்கப்படுகிறது. ஆன்லைன் மூளைக்கு மாற்ற உங்கள் அனுமதி தேவை.",
       };
     }
-    const text = await runOnlineAutoFailover(prompt, endpointCfg.modelName, brain);
+    const text = await runOnlineAutoFailover(
+      prompt,
+      endpointCfg.modelName,
+      brain,
+      options?.systemInstructionOverride
+    );
     return {
       ok: true,
       text,
-      usedBrain: role === "main_angel_online" ? "online" : "online_escalated",
+      usedBrain: normalizedRole === "main_angel_online" ? "online" : "online_escalated",
       needsEscalationApproval: false,
     };
   }
 
   // Other Teams & Work -> Offline Brain First (Ollama / FreeLLMAPI / Local endpoint)
   try {
-    const text = await runOfflineAutoFailover(prompt, endpointCfg);
+    const fullOfflinePrompt = options?.systemInstructionOverride
+      ? `${options.systemInstructionOverride}\n\n${prompt}`
+      : prompt;
+    const text = await runOfflineAutoFailover(fullOfflinePrompt, endpointCfg, normalizedRole);
     return { ok: true, text, usedBrain: "offline", needsEscalationApproval: false };
   } catch (err) {
     if (options?.allowOnlineEscalation) {
-      const text = await runOnlineAutoFailover(prompt, "Auto", brain);
+      const text = await runOnlineAutoFailover(
+        prompt,
+        "Auto",
+        brain,
+        options?.systemInstructionOverride
+      );
       return { ok: true, text, usedBrain: "online_escalated", needsEscalationApproval: false };
     }
     const reason = err instanceof Error ? err.message : String(err);
@@ -291,6 +436,8 @@ export async function testRoutedEndpointHealth(
   cfg: RouteEndpointConfig
 ): Promise<EndpointHealthResult> {
   const start = performance.now();
+  const controller = new AbortController();
+  const timer = window.setTimeout(() => controller.abort(), 5000);
   try {
     if (cfg.mode === "online") {
       const hasKey = loadAIProviders().some(
@@ -303,7 +450,28 @@ export async function testRoutedEndpointHealth(
     }
 
     const base = (cfg.baseUrl || "http://127.0.0.1:11434").replace(/\/+$/, "");
-    const res = await fetch(`${base}/api/tags`);
+    if (cfg.providerType === "openai_compatible") {
+      const modelsUrl = base.endsWith("/models")
+        ? base
+        : base.endsWith("/v1")
+        ? `${base}/models`
+        : `${base}/v1/models`;
+      const headers: Record<string, string> = {};
+      if (cfg.apiKey?.trim()) headers.Authorization = `Bearer ${cfg.apiKey.trim()}`;
+      const res = await fetch(modelsUrl, { headers, signal: controller.signal });
+      const latencyMs = Math.round(performance.now() - start);
+      if (!res.ok) {
+        return { ok: false, latencyMs, message: `Custom Endpoint HTTP ${res.status}` };
+      }
+      const data = (await res.json()) as { data?: Array<{ id?: string }> };
+      return {
+        ok: true,
+        latencyMs,
+        message: `Custom Endpoint தயார் (${data.data?.length ?? 0} models, ${latencyMs}ms)`,
+      };
+    }
+
+    const res = await fetch(`${base}/api/tags`, { signal: controller.signal });
     const latencyMs = Math.round(performance.now() - start);
     if (!res.ok) {
       return { ok: false, latencyMs, message: `Offline Engine HTTP ${res.status}` };
@@ -321,5 +489,7 @@ export async function testRoutedEndpointHealth(
       latencyMs,
       message: err instanceof Error ? err.message : "Offline engine unreachable",
     };
+  } finally {
+    window.clearTimeout(timer);
   }
 }
