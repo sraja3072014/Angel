@@ -49,14 +49,14 @@ interface AngelAtoZSuiteModalProps {
   open: boolean;
   onClose: () => void;
   brain: CloudBrainService;
-  initialTab?: "cyber" | "safety" | "release";
+  initialTab?: "safety" | "release";
 }
 
 export function AngelAtoZSuiteModal({
   open,
   onClose,
   brain,
-  initialTab = "cyber",
+  initialTab = "safety",
 }: AngelAtoZSuiteModalProps) {
   const [ui] = useUiStrings();
   const isTa = ui.lang === "ta";
@@ -187,14 +187,14 @@ export function AngelAtoZSuiteModal({
               <Shield size={16} className="text-cyan-400" />
               <span>
                 {isTa
-                  ? "புராஜெக்ட் ஏஞ்சல் — பாதுகாப்பு, குழந்தைகள் நலன் & வெளியீட்டு மையம்"
-                  : "Project Angel — Cybersecurity, Child Safety & Release Suite"}
+                  ? "புராஜெக்ட் ஏஞ்சல் — குழந்தைகள் பாதுகாப்பு & வெளியீட்டு மையம்"
+                  : "Project Angel — Child Safety & Release Center"}
               </span>
             </h3>
             <p className="text-[11px] text-slate-400 mt-0.5">
               {isTa
-                ? "தனித்து இயங்கக்கூடிய Zero-Python தொகுதிகள்: Cybersecurity • Zero Doctor • OS Doctor"
-                : "Standalone-Ready Zero-Python Modules: Cybersecurity (.exe) • Zero Doctor (.exe) • OS Doctor (.exe)"}
+                ? "குழந்தைகள் நலன், நன்மை-முதல் ஒப்புதல், வெளியீட்டுப் பட்டியல் மற்றும் ஆஃப்லைன் வரிசை"
+                : "Child safety, benefit-first approval, release checklist, and offline task queue"}
             </p>
           </div>
           <button
@@ -208,17 +208,6 @@ export function AngelAtoZSuiteModal({
 
         {/* 3 Clean Tabs */}
         <div className="px-5 py-2.5 border-b border-white/10 flex items-center gap-2 bg-black/25 overflow-x-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          <button
-            type="button"
-            onClick={() => setTab("cyber")}
-            className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition shrink-0 ${
-              tab === "cyber"
-                ? "bg-cyan-500/20 border-cyan-400/60 text-cyan-200"
-                : "bg-white/5 border-white/10 text-slate-400 hover:text-white"
-            }`}
-          >
-            {isTa ? "சைபர் பாதுகாப்பு • VPN • விளம்பரத் தடை" : "Cybersecurity • VPN • Ad-Block"}
-          </button>
           <button
             type="button"
             onClick={() => setTab("safety")}

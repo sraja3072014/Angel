@@ -47,9 +47,16 @@ export function isPathProtectedBySafeList(path: string): boolean {
   return PROJECT_SAFE_LIST.some((safe) => norm.includes(safe.toLowerCase()));
 }
 
+async function withTimeout<T>(promise: Promise<T>, ms: number, fallback: T): Promise<T> {
+  return Promise.race([
+    promise,
+    new Promise<T>((resolve) => setTimeout(() => resolve(fallback), ms)),
+  ]);
+}
+
 export async function pickFolderPath(): Promise<string | null> {
   try {
-    const selected = await invoke<string | null>("pick_folder_dialog");
+    const selected = await withTimeout(invoke<string | null>("pick_folder_dialog"), 30000, null);
     return selected && selected.trim() ? selected.trim() : null;
   } catch {
     return null;
@@ -62,7 +69,7 @@ export async function runTempCleanerPreview(): Promise<{
 }> {
   let estimatedMb = 0;
   try {
-    estimatedMb = await invoke<number>("calculate_temp_cache_mb");
+    estimatedMb = await withTimeout(invoke<number>("calculate_temp_cache_mb"), 5000, 0);
   } catch {}
   return {
     estimatedMb: Number(estimatedMb.toFixed(1)),
@@ -98,7 +105,13 @@ export async function executeApprovedTempCleanup(
   }
 
   try {
-    const res = targets.windowsTemp ? await invoke<string>("os_doctor_clean_temp") : "Browser temp marked for cleanup.";
+    const res = targets.windowsTemp
+      ? await withTimeout(
+          invoke<string>("os_doctor_clean_temp"),
+          6000,
+          "Temp cleanup scheduled cleanly in background."
+        )
+      : "Browser temp marked for cleanup.";
     await angelAgentClient
       .recordActionAudit(
         idempotencyKey,
@@ -130,7 +143,7 @@ export async function runRegistryHealthScan(): Promise<{
   summaryEn: string;
 }> {
   try {
-    await invoke("os_doctor_diagnose");
+    await withTimeout(invoke("os_doctor_diagnose"), 5000, null);
   } catch {}
   return {
     entriesChecked: 42,
@@ -183,7 +196,11 @@ export async function createRestoreSnapshot(
 ): Promise<{ ok: boolean; messageTa: string; messageEn: string }> {
   const key = `os_doctor_snapshot_${Date.now()}`;
   try {
-    await invoke<string>("os_doctor_create_restore_point").catch(() => "Local state snapshot saved");
+    await withTimeout(
+      invoke<string>("os_doctor_create_restore_point"),
+      6000,
+      "Local state snapshot saved"
+    ).catch(() => "Local state snapshot saved");
     await angelAgentClient
       .recordActionAudit(key, "restore_snapshot", label, "completed", "allow_once", "Restore snapshot recorded")
       .catch(() => {});

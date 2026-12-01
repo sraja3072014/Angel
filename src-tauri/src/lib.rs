@@ -468,34 +468,86 @@ fn open_menu_window(app: tauri::AppHandle, initial_tab: Option<String>) -> Resul
 }
 
 #[tauri::command]
-fn open_security_suite(app: tauri::AppHandle, initial_tab: Option<String>) -> Result<(), String> {
-    let tab = initial_tab.unwrap_or_else(|| "antivirus".to_string());
-    if let Some(window) = app.get_webview_window("security-suite") {
-        let _ = window.unminimize();
-        let _ = window.show();
-        let _ = window.set_focus();
-        let _ = window.emit("security-suite-switch-tab", &tab);
-        return Ok(());
+fn launch_cybershield_suite() -> Result<String, String> {
+    let mut candidates: Vec<std::path::PathBuf> = vec![
+        std::path::PathBuf::from(r"C:\Users\Public\Documents\Python Project\Angel_CyberShield_Suite\src-tauri\target\release\angel_cybershield_suite.exe"),
+        std::path::PathBuf::from(r"C:\Users\Public\Documents\Python Project\Angel_CyberShield_Suite\src-tauri\target\debug\angel_cybershield_suite.exe"),
+    ];
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidates.push(dir.join("angel_cybershield_suite.exe"));
+        }
+    }
+    if let Ok(local) = std::env::var("LOCALAPPDATA") {
+        candidates.push(
+            std::path::PathBuf::from(local)
+                .join("Angel CyberShield Suite")
+                .join("angel_cybershield_suite.exe"),
+        );
+    }
+    if let Ok(pf) = std::env::var("ProgramFiles") {
+        candidates.push(
+            std::path::PathBuf::from(pf)
+                .join("Angel CyberShield Suite")
+                .join("angel_cybershield_suite.exe"),
+        );
     }
 
-    let route = format!("/?window=security&tab={}", tab);
-    let builder = WebviewWindowBuilder::new(
-        &app,
-        "security-suite",
-        WebviewUrl::App(route.into()),
-    )
-    .title("Project Angel — CyberShield Command Center & OS Doctor")
-    .inner_size(1020.0, 700.0)
-    .min_inner_size(880.0, 600.0)
-    .transparent(true)
-    .decorations(false)
-    .resizable(true)
-    .center();
+    for path in candidates {
+        if path.exists() {
+            let mut cmd = Command::new(&path);
+            #[cfg(target_os = "windows")]
+            cmd.creation_flags(CREATE_NO_WINDOW);
+            cmd.spawn()
+                .map_err(|e| format!("Failed to launch CyberShield Suite: {}", e))?;
+            return Ok(format!("LAUNCHED:{}", path.display()));
+        }
+    }
 
-    let window = builder.build().map_err(|e| format!("Failed to create window: {}", e))?;
-    let _ = window.show();
-    let _ = window.set_focus();
-    Ok(())
+    Ok("NOT_BUILT".to_string())
+}
+
+#[tauri::command]
+fn get_machine_id() -> String {
+    let mut raw = String::new();
+    #[cfg(target_os = "windows")]
+    {
+        let mut cmd = Command::new("reg");
+        cmd.args([
+            "query",
+            r"HKLM\SOFTWARE\Microsoft\Cryptography",
+            "/v",
+            "MachineGuid",
+        ]);
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        if let Ok(out) = cmd.output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                if line.contains("MachineGuid") {
+                    if let Some(val) = line.split_whitespace().last() {
+                        raw.push_str(val);
+                    }
+                }
+            }
+        }
+    }
+    if raw.is_empty() {
+        let host = std::env::var("COMPUTERNAME").unwrap_or_else(|_| "ANGEL-PC".into());
+        let user = std::env::var("USERNAME").unwrap_or_else(|_| "USER".into());
+        raw = format!("{}::{}", host, user);
+    }
+
+    // Deterministic 128-bit FNV-1a hex fingerprint
+    let mut h1: u64 = 0xcbf29ce484222325;
+    let mut h2: u64 = 0x84222325cbf29ce4;
+    for (idx, b) in raw.as_bytes().iter().enumerate() {
+        h1 ^= *b as u64;
+        h1 = h1.wrapping_mul(0x100000001b3);
+        h2 ^= (*b as u64).wrapping_add(idx as u64);
+        h2 = h2.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}{:016x}", h1, h2)
 }
 
 #[tauri::command]
@@ -2296,7 +2348,8 @@ pub fn run() {
             minimize_to_tray,
             execute_os_reflex,
             open_system_target,
-            open_security_suite,
+            launch_cybershield_suite,
+            get_machine_id,
             open_menu_window,
             set_auto_start,
             proxy_local_llm_request,

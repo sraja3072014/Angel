@@ -12,7 +12,6 @@ import {
   GitMerge,
   Smartphone,
   ShieldCheck,
-  Stethoscope,
   BarChart3,
   X,
   CheckCircle2,
@@ -27,8 +26,6 @@ import {
   Search,
   RefreshCw,
   Zap,
-  Lock,
-  Unlock,
   Clock,
   ExternalLink,
   Volume2,
@@ -112,7 +109,6 @@ import {
 interface MenuControlCenterProps {
   initialTab?: string;
   onClose?: () => void;
-  onOpenSecurity?: (tab: string) => void;
 }
 
 function normalizeTab(tab?: string): string {
@@ -121,8 +117,6 @@ function normalizeTab(tab?: string): string {
   if (lower === "general") return "general";
   if (lower === "brain") return "brain";
   if (lower === "voice" || lower === "avatar" || lower === "avatar_voice") return "avatar_voice";
-  if (lower === "antivirus" || lower === "firewall" || lower === "security" || lower === "doctor" || lower === "cybershield")
-    return "cybershield";
   if (lower === "plugins" || lower === "skills" || lower === "forge" || lower === "workflows" || lower === "tools")
     return "tools";
   if (
@@ -162,7 +156,6 @@ interface SkillItem {
 export function MenuControlCenterWindow({
   initialTab = "general",
   onClose,
-  onOpenSecurity,
 }: MenuControlCenterProps) {
   const [ui, uiLang, setUiLang] = useUiStrings();
   const [activeTab, setActiveTab] = useState<string>(() => normalizeTab(initialTab));
@@ -1092,33 +1085,6 @@ export function MenuControlCenterWindow({
       status: "active",
     },
     {
-      id: "s5",
-      name: "Aegis Antivirus Quick Scan",
-      description: "Scans active Downloads, Desktop and Startup programs for threats",
-      category: "security",
-      command: "run_aegis_quick_scan",
-      adminRequired: false,
-      status: "active",
-    },
-    {
-      id: "s6",
-      name: "Internet Lockdown Switch",
-      description: "Instantly drops all inbound/outbound Windows network sockets",
-      category: "security",
-      command: "firewall_toggle_lockdown",
-      adminRequired: true,
-      status: "active",
-    },
-    {
-      id: "s7",
-      name: "USB Removable Sentry",
-      description: "Scans newly mounted USB drives for autorun.inf threats",
-      category: "security",
-      command: "scan_removable_drives",
-      adminRequired: false,
-      status: "active",
-    },
-    {
       id: "s8",
       name: "Windows Event Doctor",
       description: "Parses system logs to identify failing services and crashes",
@@ -1258,15 +1224,6 @@ export function MenuControlCenterWindow({
       } else if (skill.command === "os_doctor_clean_temp") {
         const res = await invoke<string>("os_doctor_clean_temp");
         showToast(res || "Temporary files cleaned.");
-      } else if (skill.command === "run_aegis_quick_scan") {
-        await invoke("run_aegis_quick_scan");
-        showToast("Aegis Quick Scan completed.");
-      } else if (skill.command === "firewall_toggle_lockdown") {
-        const res = await invoke<string>("firewall_toggle_lockdown", { activate: false });
-        showToast(`Firewall: ${res}`);
-      } else if (skill.command === "scan_removable_drives") {
-        await invoke("scan_removable_drives");
-        showToast("USB drive scan completed.");
       } else if (skill.command === "scan_windows_errors") {
         await invoke("scan_windows_errors");
         showToast("Event log diagnostics scanned.");
@@ -1372,104 +1329,6 @@ export function MenuControlCenterWindow({
   };
 
   // ==========================================
-  // TAB 10: AI ANTIVIRUS & SMART FIREWALL
-  // ==========================================
-  const [sentryActive, setSentryActive] = useState<boolean>(true);
-  const [lockdownState, setLockdownState] = useState<boolean>(false);
-  const [avFeedback, setAvFeedback] = useState<string>("");
-
-  const handleToggleLockdown = async () => {
-    const next = !lockdownState;
-    setLockdownState(next);
-    try {
-      const res = await invoke<string>("firewall_toggle_lockdown", { activate: next }).catch(
-        () => invoke<string>("set_firewall_lockdown", { enable: next })
-      );
-      setAvFeedback(res || (next ? "Lockdown engaged" : "Traffic permitted"));
-      showToast(next ? "Internet Lockdown Activated" : "Internet Lockdown Deactivated");
-    } catch (e: any) {
-      setAvFeedback(`Lockdown error: ${e?.message || e}`);
-    }
-  };
-
-  const handleQuickScan = async () => {
-    setAvFeedback("Running instant Aegis Antivirus scan...");
-    try {
-      await invoke("run_aegis_quick_scan");
-      setAvFeedback("Scan complete: 0 active threats detected in core paths.");
-      showToast("Aegis Quick Scan completed.");
-    } catch (e: any) {
-      setAvFeedback(`Scan error: ${e?.message || e}`);
-    }
-  };
-
-  const handleOpenStandaloneSecurity = async () => {
-    if (onOpenSecurity) {
-      onOpenSecurity("antivirus");
-      return;
-    }
-    try {
-      await invoke("open_security_suite", { initialTab: "antivirus" });
-    } catch (e: any) {
-      showToast(`Could not open Security Suite: ${e?.message || e}`);
-    }
-  };
-
-  // ==========================================
-  // TAB 11: OS DOCTOR STATE
-  // ==========================================
-  const [doctorLog, setDoctorLog] = useState<string>("");
-  const [doctorBusy, setDoctorBusy] = useState<boolean>(false);
-
-  const handleAutoHealSystem = async () => {
-    setDoctorBusy(true);
-    setDoctorLog("Executing 1-Click Auto-Heal sequence...\n- Cleaning temporary files\n- Resetting audio graph\n- Flushing network stack");
-    try {
-      const tempRes = await invoke<string>("os_doctor_clean_temp").catch(() => "Temp cleaned");
-      const audioRes = await invoke<string>("os_doctor_heal_audio").catch(() => "Audio restored");
-      const netRes = await invoke<string>("os_doctor_heal_network").catch(() => "Network responsive");
-      setDoctorLog(
-        `Auto-Heal Finished:\n• Temp: ${tempRes}\n• Audio: ${audioRes}\n• Network: ${netRes}\nAll systems verified operational.`
-      );
-      showToast("Auto-Heal finished successfully!");
-    } catch (e: any) {
-      setDoctorLog(`Auto-Heal error: ${e?.message || e}`);
-    } finally {
-      setDoctorBusy(false);
-    }
-  };
-
-  const handleDeepRepairSfc = async () => {
-    setDoctorBusy(true);
-    setDoctorLog("Initiating Deep Windows System Integrity Check (SFC /scannow)...");
-    try {
-      const res = await invoke<string>("run_deep_os_repair").catch(() =>
-        invoke<string>("os_doctor_repair_system")
-      );
-      setDoctorLog(`SFC Scan Output:\n${res}`);
-      showToast("System integrity check completed.");
-    } catch (e: any) {
-      setDoctorLog(`Repair error: ${e?.message || e}`);
-    } finally {
-      setDoctorBusy(false);
-    }
-  };
-
-  const handleCreateRestore = async () => {
-    setDoctorBusy(true);
-    setDoctorLog("Creating Windows System Restore Point 'Angel_AI_RestorePoint'...");
-    try {
-      const res = await invoke<string>("os_doctor_create_restore_point");
-      setDoctorLog(res);
-      showToast("Restore point created.");
-    } catch (e: any) {
-      setDoctorLog(`Restore point error: ${e?.message || e}`);
-    } finally {
-      setDoctorBusy(false);
-    }
-  };
-
-  // ==========================================
   // TAB 12: AI USAGE & COST TELEMETRY
   // ==========================================
   const [telemetry, setTelemetry] = useState<UsageTelemetry>(getUsageTelemetry());
@@ -1492,9 +1351,8 @@ export function MenuControlCenterWindow({
     { id: "general", label: ui.sections.general, icon: Sliders, group: "1. Workspace" },
     { id: "brain", label: ui.sections.brain, icon: Brain, group: "2. Intelligence" },
     { id: "avatar_voice", label: ui.sections.avatar_voice, icon: Mic, group: "3. Companion" },
-    { id: "cybershield", label: ui.sections.cybershield, icon: ShieldCheck, group: "4. Security" },
-    { id: "tools", label: ui.sections.tools, icon: Wrench, group: "5. Extensibility" },
-    { id: "settings_support", label: ui.sections.settings_support, icon: Cloud, group: "6. System" },
+    { id: "tools", label: ui.sections.tools, icon: Wrench, group: "4. Extensibility" },
+    { id: "settings_support", label: ui.sections.settings_support, icon: Cloud, group: "5. System" },
   ];
 
   return (
@@ -5471,159 +5329,6 @@ export function MenuControlCenterWindow({
               </div>
             )}
 
-            {/* 10. AI ANTIVIRUS & SMART FIREWALL TAB */}
-            {(activeTab === "cybershield" || activeTab === "security") && (
-              <div className="space-y-6 max-w-3xl">
-                <div className="flex items-center justify-between">
-                  <div>
-                    <h2 className="text-lg font-bold text-white flex items-center gap-2">
-                      <ShieldCheck size={18} className="text-emerald-400" />
-                      <span>AI Antivirus & Smart Firewall (Angel CyberShield)</span>
-                    </h2>
-                    <p className="text-xs text-slate-400 mt-1">
-                      Real-time download sentry, zero-day threat quarantine vault, and 1-click internet lockdown.
-                    </p>
-                  </div>
-                  <button
-                    onClick={handleOpenStandaloneSecurity}
-                    className="px-3 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-300 font-bold text-xs flex items-center gap-1.5 transition"
-                  >
-                    <ExternalLink size={13} />
-                    <span>Open CyberSecurity Window</span>
-                  </button>
-                </div>
-
-                <ModelRoutingAuditPanel showRouting={false} showAuditLog={true} />
-
-                <div className="grid grid-cols-1 sm:grid-cols-2 gap-3.5">
-                  {/* Realtime Sentry */}
-                  <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-3">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-white">24/7 Downloads Sentry</span>
-                      <span className="px-2 py-0.5 rounded text-[10px] font-mono bg-emerald-500/20 text-emerald-300">
-                        Active
-                      </span>
-                    </div>
-                    <p className="text-xs text-slate-400">
-                      Continuously inspects incoming downloads for executable malware signatures.
-                    </p>
-                    <button
-                      onClick={() => setSentryActive(!sentryActive)}
-                      className="px-3 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 text-xs font-semibold text-white transition"
-                    >
-                      {sentryActive ? "Sentry Active (Monitoring)" : "Sentry Paused"}
-                    </button>
-                  </div>
-
-                  {/* Firewall Lockdown */}
-                  <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-3">
-                    <div className="flex items-center justify-between">
-                      <span className="text-xs font-bold text-white">Internet Lockdown</span>
-                      <span
-                        className={`px-2 py-0.5 rounded text-[10px] font-mono ${
-                          lockdownState ? "bg-rose-500/20 text-rose-300" : "bg-cyan-500/20 text-cyan-300"
-                        }`}
-                      >
-                        {lockdownState ? "Engaged" : "Normal"}
-                      </span>
-                    </div>
-                    <p className="text-xs text-slate-400">
-                      Drop all Windows network connections in emergencies via Windows Filtering Platform.
-                    </p>
-                    <button
-                      onClick={handleToggleLockdown}
-                      className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-2 transition ${
-                        lockdownState
-                          ? "bg-emerald-600 text-white"
-                          : "bg-rose-600 hover:bg-rose-500 text-white"
-                      }`}
-                    >
-                      {lockdownState ? <Unlock size={14} /> : <Lock size={14} />}
-                      <span>{lockdownState ? "Disable Lockdown" : "Engage Emergency Lockdown"}</span>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Instant Quick Scan */}
-                <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-3">
-                  <div className="text-xs font-bold text-white">Aegis AI Threat Scanner</div>
-                  <div className="flex items-center gap-3">
-                    <button
-                      onClick={handleQuickScan}
-                      className="px-4 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 transition"
-                    >
-                      <Play size={14} />
-                      <span>Run Quick Antivirus Scan</span>
-                    </button>
-                  </div>
-                  {avFeedback && (
-                    <div className="p-2.5 rounded-lg bg-black/40 text-xs font-mono text-cyan-200">
-                      {avFeedback}
-                    </div>
-                  )}
-                </div>
-              </div>
-            )}
-
-            {/* 11. OS DOCTOR TAB */}
-            {(activeTab === "cybershield" || activeTab === "doctor") && (
-              <div className="space-y-6 max-w-3xl">
-                <div>
-                  <h2 className="text-lg font-bold text-white flex items-center gap-2">
-                    <Stethoscope size={18} className="text-cyan-400" />
-                    <span>OS Doctor Diagnostics & 1-Click Auto-Heal</span>
-                  </h2>
-                  <p className="text-xs text-slate-400 mt-1">
-                    Identify Windows event errors, purge temporary files, reset networking, and run deep system repairs.
-                  </p>
-                </div>
-
-                {/* 1-Click Actions */}
-                <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                  <button
-                    disabled={doctorBusy}
-                    onClick={handleAutoHealSystem}
-                    className="p-4 rounded-xl bg-emerald-500/10 hover:bg-emerald-500/20 border border-emerald-400/40 text-left transition disabled:opacity-50"
-                  >
-                    <div className="text-xs font-bold text-emerald-300">1-Click Auto-Heal</div>
-                    <div className="text-[11px] text-slate-300 mt-1">
-                      Clean temp files, reset audio services & flush DNS stack.
-                    </div>
-                  </button>
-
-                  <button
-                    disabled={doctorBusy}
-                    onClick={handleDeepRepairSfc}
-                    className="p-4 rounded-xl bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-400/40 text-left transition disabled:opacity-50"
-                  >
-                    <div className="text-xs font-bold text-cyan-300">Deep SFC Scan</div>
-                    <div className="text-[11px] text-slate-300 mt-1">
-                      Execute Windows System File Checker (SFC /scannow) in background.
-                    </div>
-                  </button>
-
-                  <button
-                    disabled={doctorBusy}
-                    onClick={handleCreateRestore}
-                    className="p-4 rounded-xl bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-400/40 text-left transition disabled:opacity-50"
-                  >
-                    <div className="text-xs font-bold text-indigo-300">Restore Point</div>
-                    <div className="text-[11px] text-slate-300 mt-1">
-                      Create Windows snapshot before major operations.
-                    </div>
-                  </button>
-                </div>
-
-                {/* Diagnostic Output */}
-                <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-2">
-                  <div className="text-xs font-semibold text-white">Diagnostics Output</div>
-                  <div className="h-44 overflow-y-auto p-3 rounded-lg bg-black/50 border border-white/10 font-mono text-xs text-cyan-200 whitespace-pre-wrap">
-                    {doctorLog || "Select an action above to diagnose and heal Windows system components."}
-                  </div>
-                </div>
-              </div>
-            )}
-
             {/* 12. AI USAGE & TELEMETRY TAB */}
             {((activeTab === "settings_support" && settingsSubTab === "usage") || activeTab === "telemetry") && (
               <div className="space-y-6 max-w-3xl">
@@ -5736,7 +5441,7 @@ export function MenuControlCenterWindow({
                 </div>
 
                 <div className="p-3.5 rounded-xl bg-black/40 border border-white/5 text-[11px] text-slate-400 font-mono leading-relaxed">
-                  Project Angel V3 saves API costs by intercepting volume, brightness, screenshots, media control, application launches, and antivirus scans as instant offline Rust OS reflexes without sending tokens to cloud LLMs.
+                  Project Angel V3 saves API costs by intercepting volume, brightness, screenshots, media control, and application launches as instant offline Rust OS reflexes without sending tokens to cloud LLMs.
                 </div>
               </div>
             )}

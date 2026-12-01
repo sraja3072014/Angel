@@ -1,4 +1,4 @@
-import { memo, useCallback, useEffect, useRef, useState } from "react";
+import { Suspense, lazy, memo, useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -55,8 +55,14 @@ import {
   signOutWorkspace,
   subscribeToAuthWorkspace,
 } from "./services/supabaseAuth";
-import { MenuControlCenterWindow } from "./components/MenuControlCenterWindow";
-import { CyberShieldSecuritySuite } from "./components/CyberShieldSecuritySuite";
+const MenuControlCenterWindow = lazy(() =>
+  import("./components/MenuControlCenterWindow").then((m) => ({ default: m.MenuControlCenterWindow }))
+);
+import {
+  activate24CharKeyWithSuperAdmin,
+  heartbeatSuperAdminLicense,
+  SuperAdminLicenseState,
+} from "./services/superAdminLicense";
 import { HoloEarthStage } from "./components/HoloEarthStage";
 import { GeminiSidebar, ChatSession } from "./components/GeminiSidebar";
 import { WorkshopStagePanel } from "./components/WorkshopStagePanel";
@@ -81,11 +87,21 @@ import { ActionPayload, executeActionIntent } from "./services/actionExecutor";
 import { ActionResultCard } from "./components/ActionResultCard";
 import { AgentStepLog, runAutonomousAgent, shouldUseAutonomousAgent, UiActionArgs } from "./services/autonomousAgent";
 import { useAngelVoice } from "./hooks/useAngelVoice";
-import { AngelLiveAtlasModule } from "./components/AngelLiveAtlasModule";
-import { AngelTeamWorkspace } from "./components/AngelTeamWorkspace";
-import { AngelToolsSuite } from "./components/AngelToolsSuite";
-import { AngelToolsHub } from "./components/AngelToolsHub";
-import { AngelAtoZSuiteModal } from "./components/AngelAtoZSuiteModal";
+const AngelLiveAtlasModule = lazy(() =>
+  import("./components/AngelLiveAtlasModule").then((m) => ({ default: m.AngelLiveAtlasModule }))
+);
+const AngelTeamWorkspace = lazy(() =>
+  import("./components/AngelTeamWorkspace").then((m) => ({ default: m.AngelTeamWorkspace }))
+);
+const AngelToolsSuite = lazy(() =>
+  import("./components/AngelToolsSuite").then((m) => ({ default: m.AngelToolsSuite }))
+);
+const AngelToolsHub = lazy(() =>
+  import("./components/AngelToolsHub").then((m) => ({ default: m.AngelToolsHub }))
+);
+const AngelAtoZSuiteModal = lazy(() =>
+  import("./components/AngelAtoZSuiteModal").then((m) => ({ default: m.AngelAtoZSuiteModal }))
+);
 import {
   checkContentAndLikenessSafety,
   evaluateChildSafetyTick,
@@ -117,15 +133,6 @@ interface ChatMessage {
   actionPayload?: ActionPayload;
   agentStep?: string;
   agentLogs?: AgentStepLog[];
-}
-
-interface ThreatAlertPayload {
-  file_name: string;
-  file_path: string;
-  sha256: string;
-  risk_level: string;
-  threat_type: string;
-  timestamp: string;
 }
 
 const brain = new CloudBrainService();
@@ -230,7 +237,10 @@ export default function App() {
 
   // Layout & Navigation State (Collapsed by default for clean 3D Satellite Earth view)
   const [sidebarCollapsed, setSidebarCollapsed] = useState(true);
-  const [activeModal, setActiveModal] = useState<{ type: "menu" | "security"; tab: string } | null>(null);
+  const [activeModal, setActiveModal] = useState<{ type: "menu"; tab: string } | null>(null);
+  const [licenseState, setLicenseState] = useState<SuperAdminLicenseState | null>(null);
+  const [licenseKeyInput, setLicenseKeyInput] = useState("");
+  const [licenseMsg, setLicenseMsg] = useState<string | null>(null);
   const [showGetAppModal, setShowGetAppModal] = useState(false);
   const [temporaryChat, setTemporaryChat] = useState(false);
   const [workspaceProfile, setWorkspaceProfile] = useState<AngelWorkspaceProfile>(() =>
@@ -252,8 +262,8 @@ export default function App() {
   const [showResourcesHub, setShowResourcesHub] = useState(false);
   const [showAtoZSuite, setShowAtoZSuite] = useState<{
     open: boolean;
-    tab: "cyber" | "safety" | "release";
-  }>({ open: false, tab: "cyber" });
+    tab: "safety" | "release";
+  }>({ open: false, tab: "safety" });
   const [pendingWinMod, setPendingWinMod] = useState<WindowsModPattern | null>(null);
   const [winModOutput, setWinModOutput] = useState("");
 
@@ -541,9 +551,6 @@ export default function App() {
   const [, setAudioLevel] = useState<number>(0);
   const [micErrorMessage, setMicErrorMessage] = useState<string | null>(null);
 
-  // Live Threat Notification
-  const [activeThreat, setActiveThreat] = useState<ThreatAlertPayload | null>(null);
-
   // Clock
   const [now, setNow] = useState<Date>(new Date());
   useEffect(() => {
@@ -590,17 +597,26 @@ export default function App() {
     });
   }, []);
 
-  // Rust Real-Time Threat Alerts
+  // Super Admin Unified Licensing Heartbeat (ANGEL_OS: 90-day TRIAL_OPEN <-> KEY_ENFORCED)
   useEffect(() => {
-    const unlisten = listen<ThreatAlertPayload>("aegis_threat_detected", (event) => {
-      if (event.payload) {
-        setActiveThreat(event.payload);
-      }
-    });
-    return () => {
-      unlisten.then((f) => f());
-    };
+    heartbeatSuperAdminLicense("ANGEL_OS", "3.1.0")
+      .then((res) => setLicenseState(res))
+      .catch(() => {});
   }, []);
+
+  // Launch standalone Angel CyberShield Suite executable cleanly
+  const handleLaunchCyberShieldSuite = async () => {
+    try {
+      const res = await invoke<string>("launch_cybershield_suite");
+      if (res === "NOT_BUILT") {
+        setMicErrorMessage(
+          "Standalone Angel CyberShield Suite is not built yet. Build Angel_CyberShield_Suite to launch it."
+        );
+      }
+    } catch (err: any) {
+      setMicErrorMessage(`CyberShield launcher error: ${err?.message || err}`);
+    }
+  };
 
   // Main Prompt Box Live Tamil Voice Discussion ("Stop Discussion" -> Text Flow)
   const {
@@ -684,14 +700,11 @@ export default function App() {
       return;
     }
 
-    // On-Demand A-to-Z Suite trigger (VPN / Ad-Block / Child Safety / Release Checklist)
-    if (/\b(a-?to-?z\s*suite|multi-?country\s*vpn|ad-?block|child\s*safety|release\s*checklist|grace\s*church\s*os\s*checklist)\b/i.test(prompt)) {
-      const targetTab =
-        /child\s*safety/i.test(prompt)
-          ? "safety"
-          : /release\s*checklist|grace\s*church/i.test(prompt)
-          ? "release"
-          : "cyber";
+    // On-Demand CyberShield / Child Safety trigger
+    if (/\b(multi-?country\s*vpn|ad-?block|cybershield|os\s*doctor)\b/i.test(prompt)) {
+      handleLaunchCyberShieldSuite();
+    } else if (/\b(child\s*safety|release\s*checklist|grace\s*church\s*os\s*checklist)\b/i.test(prompt)) {
+      const targetTab = /child\s*safety/i.test(prompt) ? "safety" : "release";
       setShowAtoZSuite({ open: true, tab: targetTab });
     }
 
@@ -1458,8 +1471,8 @@ NEVER produce any Python (.py) code or dependencies.`;
               setActiveModal({ type: "menu", tab: "settings_support" });
               performed.push("opened settings");
             } else if (args.open_section === "cybershield") {
-              setActiveModal({ type: "security", tab: "cybershield" });
-              performed.push("opened cybershield");
+              handleLaunchCyberShieldSuite();
+              performed.push("launched standalone cybershield");
             }
             if (args.speak && !voiceMuted) {
               voiceRef.current?.speak(args.speak, () => setSpeaking(true), () => setSpeaking(false));
@@ -1669,21 +1682,6 @@ NEVER produce any Python (.py) code or dependencies.`;
     }
   };
 
-  // Quarantine threat file
-  const handleQuarantineThreat = async (filePath: string) => {
-    try {
-      await invoke("quarantine_file", { filePath });
-      setActiveThreat(null);
-      voiceRef.current?.speak(
-        "Threat isolated in Quarantine Vault.",
-        () => setSpeaking(true),
-        () => setSpeaking(false)
-      );
-    } catch (err: any) {
-      console.warn("Quarantine error:", err);
-    }
-  };
-
   // Window control helpers: Minimize to Tray & Complete Application Exit
   const handleMinimize = async () => {
     try {
@@ -1854,35 +1852,6 @@ NEVER produce any Python (.py) code or dependencies.`;
             </div>
           </div>
         </header>
-
-        {/* Real-time Threat Alert Toast Banner */}
-        {activeThreat && (
-          <div className="mx-4 my-2 p-3 rounded-2xl bg-rose-950/80 border border-rose-500/80 backdrop-blur-xl shadow-lg flex items-center justify-between gap-3 animate-in fade-in duration-200">
-            <div className="flex items-center gap-2.5 overflow-hidden">
-              <AlertTriangle size={18} className="text-rose-400 shrink-0 animate-bounce" />
-              <div className="overflow-hidden">
-                <div className="text-xs font-bold text-white truncate">
-                  Threat Blocked: {activeThreat.file_name} ({activeThreat.threat_type})
-                </div>
-                <div className="text-[10px] text-slate-300 font-mono truncate">{activeThreat.file_path}</div>
-              </div>
-            </div>
-            <div className="flex items-center gap-2 shrink-0">
-              <button
-                onClick={() => handleQuarantineThreat(activeThreat.file_path)}
-                className="px-3 py-1 rounded-xl bg-rose-600 hover:bg-rose-500 text-white text-xs font-bold"
-              >
-                Quarantine
-              </button>
-              <button
-                onClick={() => setActiveThreat(null)}
-                className="p-1 rounded-lg text-slate-300 hover:text-white"
-              >
-                <X size={14} />
-              </button>
-            </div>
-          </div>
-        )}
 
         {/* Microphone Error Notice */}
         {micErrorMessage && (
@@ -2194,17 +2163,6 @@ NEVER produce any Python (.py) code or dependencies.`;
                         <span>Add more drive</span>
                       </button>
 
-                      <button
-                        onClick={() => {
-                          setShowAtoZSuite({ open: true, tab: "cyber" });
-                          setShowPlusMenu(false);
-                        }}
-                        className="w-full text-left px-3 py-2 rounded-xl hover:bg-white/10 flex items-center gap-2.5 text-slate-200"
-                      >
-                        <Wrench size={14} className="text-emerald-400" />
-                        <span>A-to-Z Security &amp; Release</span>
-                      </button>
-
                       {/* More Uploads Expandable Submenu */}
                       <div className="relative">
                         <button
@@ -2424,47 +2382,51 @@ NEVER produce any Python (.py) code or dependencies.`;
       </div>
 
       {/* Focused Satellite Map, Camera & Current Location Weather View (On-Demand) */}
-      {showAtlasModule && (
-        <AngelLiveAtlasModule
-          onClose={() => setShowAtlasModule(false)}
-          onInspectSnapshot={(b64, loc) => {
-            setShowAtlasModule(false);
-            handleSendMessage(`இந்த கேமரா புகைப்படத்தை (${loc}) ஆய்வு செய்து தமிழில் விளக்கவும்.`, b64);
-          }}
-        />
-      )}
+      <Suspense fallback={null}>
+        {showAtlasModule && (
+          <AngelLiveAtlasModule
+            onClose={() => setShowAtlasModule(false)}
+            onInspectSnapshot={(b64, loc) => {
+              setShowAtlasModule(false);
+              handleSendMessage(`இந்த கேமரா புகைப்படத்தை (${loc}) ஆய்வு செய்து தமிழில் விளக்கவும்.`, b64);
+            }}
+          />
+        )}
 
-      {/* Project Manager-led Team Workflow & Morphism UI/UX Design Studio */}
-      {showTeamBoard && (
-        <AngelTeamWorkspace
-          onClose={() => setShowTeamBoard(false)}
-          brain={brain}
-        />
-      )}
+        {/* Project Manager-led Team Workflow & Morphism UI/UX Design Studio */}
+        {showTeamBoard && (
+          <AngelTeamWorkspace
+            onClose={() => setShowTeamBoard(false)}
+            brain={brain}
+          />
+        )}
 
-      {/* Clean-Room Replica, 42 Tools Catalog, Checker, VAPT & OpenAlternative Suite */}
-      {showToolsSuite && (
-        <AngelToolsSuite
-          onClose={() => setShowToolsSuite(false)}
-          brain={brain}
-        />
-      )}
+        {/* Clean-Room Replica, 42 Tools Catalog, Checker, VAPT & OpenAlternative Suite */}
+        {showToolsSuite && (
+          <AngelToolsSuite
+            onClose={() => setShowToolsSuite(false)}
+            brain={brain}
+          />
+        )}
 
-      {/* Curated Tools & Resources Hub */}
-      {showResourcesHub && (
-        <AngelToolsHub
-          onClose={() => setShowResourcesHub(false)}
-          brain={brain}
-        />
-      )}
+        {/* Curated Tools & Resources Hub */}
+        {showResourcesHub && (
+          <AngelToolsHub
+            onClose={() => setShowResourcesHub(false)}
+            brain={brain}
+          />
+        )}
 
-      {/* A-to-Z Zero-Python Cybersecurity, Child Safety & Release Suite */}
-      <AngelAtoZSuiteModal
-        open={showAtoZSuite.open}
-        initialTab={showAtoZSuite.tab}
-        onClose={() => setShowAtoZSuite((prev) => ({ ...prev, open: false }))}
-        brain={brain}
-      />
+        {/* A-to-Z Zero-Python Cybersecurity, Child Safety & Release Suite */}
+        {showAtoZSuite.open && (
+          <AngelAtoZSuiteModal
+            open={showAtoZSuite.open}
+            initialTab={showAtoZSuite.tab}
+            onClose={() => setShowAtoZSuite((prev) => ({ ...prev, open: false }))}
+            brain={brain}
+          />
+        )}
+      </Suspense>
 
       {/* Master Control Center Glass Modal Overlay */}
       {closeBackupPrompt && (
@@ -2633,26 +2595,52 @@ NEVER produce any Python (.py) code or dependencies.`;
         }}
       />
 
-      {activeModal?.type === "menu" && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/75 backdrop-blur-xl animate-in fade-in duration-150">
-          <div className="w-full h-full max-w-6xl max-h-[92vh] overflow-hidden flex flex-col box-border z-50 shadow-2xl">
-            <MenuControlCenterWindow
-              initialTab={activeModal.tab}
-              onClose={() => setActiveModal(null)}
-              onOpenSecurity={(tab) => setActiveModal({ type: "security", tab })}
-            />
+      <Suspense fallback={null}>
+        {activeModal?.type === "menu" && (
+          <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-4 bg-black/75 backdrop-blur-xl animate-in fade-in duration-150">
+            <div className="w-full h-full max-w-6xl max-h-[92vh] overflow-hidden flex flex-col box-border z-50 shadow-2xl">
+              <MenuControlCenterWindow
+                initialTab={activeModal.tab}
+                onClose={() => setActiveModal(null)}
+              />
+            </div>
           </div>
-        </div>
-      )}
+        )}
+      </Suspense>
 
-      {/* Angel CyberShield Command Center Glass Modal Overlay */}
-      {activeModal?.type === "security" && (
-        <div className="fixed inset-0 z-50 flex items-center justify-center p-2 sm:p-5 bg-black/70 backdrop-blur-xl animate-in fade-in duration-150">
-          <div className="w-full h-full max-w-5xl max-h-[92vh] rounded-3xl overflow-hidden shadow-2xl border border-cyan-400/40 relative">
-            <CyberShieldSecuritySuite
-              initialTab={activeModal.tab}
-              onClose={() => setActiveModal(null)}
+      {/* Super Admin KEY_ENFORCED Hardware-Bound 24-Char Activation Gate */}
+      {licenseState && !licenseState.allowed && (
+        <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 backdrop-blur-xl p-4">
+          <div className="w-full max-w-md rounded-2xl bg-slate-950/95 border border-cyan-400/40 p-6 shadow-2xl text-white space-y-4">
+            <div className="text-sm font-extrabold text-cyan-300">
+              Project Angel — 24-Character License Activation Required
+            </div>
+            <p className="text-xs text-slate-300">
+              {licenseState.error || "Enter your single-use 24-character hardware-bound key from Super Admin."}
+            </p>
+            <div className="text-[11px] font-mono text-slate-400">
+              Machine ID: {licenseState.machineId}
+            </div>
+            <input
+              value={licenseKeyInput}
+              onChange={(e) => setLicenseKeyInput(e.target.value.toUpperCase())}
+              placeholder="XXXX-XXXX-XXXX-XXXX-XXXX-XXXX"
+              className="w-full px-3 py-2 rounded-xl bg-white/5 border border-white/15 font-mono text-xs text-white"
             />
+            {licenseMsg && <div className="text-xs text-amber-300">{licenseMsg}</div>}
+            <button
+              onClick={async () => {
+                const res = await activate24CharKeyWithSuperAdmin("ANGEL_OS", licenseKeyInput);
+                setLicenseMsg(res.message);
+                if (res.activated) {
+                  const next = await heartbeatSuperAdminLicense("ANGEL_OS", "3.1.0");
+                  setLicenseState(next);
+                }
+              }}
+              className="w-full py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs transition"
+            >
+              Activate Hardware-Bound Key
+            </button>
           </div>
         </div>
       )}

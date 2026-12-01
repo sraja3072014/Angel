@@ -381,31 +381,42 @@ export function CyberShieldSecuritySuite({
 
   const isSecure = readinessScore >= 80 && activeShieldsCount >= 5;
 
-  // Initial Data Sync
+  // Lightweight initial sync on Overview; heavy scans run lazily on-demand per tab
   useEffect(() => {
-    refreshAllStatus();
+    let mounted = true;
+    invoke<CanaryGuardStatus>("check_canary_status")
+      .then((canary) => {
+        if (mounted) setCanaryStatus(canary);
+      })
+      .catch(() => {});
+    return () => {
+      mounted = false;
+    };
   }, []);
 
+  useEffect(() => {
+    if (activeTab === "firewall_usb" || activeTab === "settings") {
+      refreshAllStatus();
+    }
+  }, [activeTab]);
+
+  const withTimeout = <T,>(promise: Promise<T>, ms = 4500): Promise<T> =>
+    Promise.race([
+      promise,
+      new Promise<never>((_, reject) => setTimeout(() => reject(new Error("Timed out")), ms)),
+    ]);
+
   const refreshAllStatus = async () => {
-    try {
-      const canary = await invoke<CanaryGuardStatus>("check_canary_status");
-      setCanaryStatus(canary);
-    } catch {}
-
-    try {
-      const hardening = await invoke<WindowsHardeningReport>("audit_windows_hardening");
-      setHardeningReport(hardening);
-    } catch {}
-
-    try {
-      const usbRep = await invoke<UsbNetworkAnomalyReport>("scan_usb_and_network_anomalies");
-      setUsbAnomalyReport(usbRep);
-    } catch {}
-
-    try {
-      const ports = await invoke<ListeningPortInfo[]>("scan_active_ports_and_processes");
-      setListeningPorts(ports);
-    } catch {}
+    const [canaryRes, hardeningRes, usbRes, portsRes] = await Promise.allSettled([
+      withTimeout(invoke<CanaryGuardStatus>("check_canary_status")),
+      withTimeout(invoke<WindowsHardeningReport>("audit_windows_hardening")),
+      withTimeout(invoke<UsbNetworkAnomalyReport>("scan_usb_and_network_anomalies")),
+      withTimeout(invoke<ListeningPortInfo[]>("scan_active_ports_and_processes")),
+    ]);
+    if (canaryRes.status === "fulfilled") setCanaryStatus(canaryRes.value);
+    if (hardeningRes.status === "fulfilled") setHardeningReport(hardeningRes.value);
+    if (usbRes.status === "fulfilled") setUsbAnomalyReport(usbRes.value);
+    if (portsRes.status === "fulfilled") setListeningPorts(portsRes.value);
   };
 
   // Threat Intel Database Sync
