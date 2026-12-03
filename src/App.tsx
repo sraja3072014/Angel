@@ -35,6 +35,7 @@ import {
   Satellite,
   Users,
   Wrench,
+  Settings,
 } from "lucide-react";
 import "./App.css";
 import {
@@ -87,6 +88,10 @@ import { ActionPayload, executeActionIntent } from "./services/actionExecutor";
 import { ActionResultCard } from "./components/ActionResultCard";
 import { AgentStepLog, runAutonomousAgent, shouldUseAutonomousAgent, UiActionArgs } from "./services/autonomousAgent";
 import { useAngelVoice } from "./hooks/useAngelVoice";
+import type { VisionFixResult } from "./components/VisionFixHUD";
+const VisionFixHUD = lazy(() =>
+  import("./components/VisionFixHUD").then((m) => ({ default: m.VisionFixHUD }))
+);
 const AngelLiveAtlasModule = lazy(() =>
   import("./components/AngelLiveAtlasModule").then((m) => ({ default: m.AngelLiveAtlasModule }))
 );
@@ -352,6 +357,29 @@ export default function App() {
 
   // Workspace Mode: "chat" vs "task" vs "workshop"
   const [workspaceMode, setWorkspaceMode] = useState<"chat" | "task" | "workshop">("chat");
+  const isAndroidPlatform = typeof navigator !== "undefined" && /android/i.test(navigator.userAgent);
+  const [isMobileViewport, setIsMobileViewport] = useState<boolean>(() =>
+    typeof window !== "undefined" ? window.innerWidth < 768 || /android/i.test(navigator.userAgent) : false
+  );
+  const [mobileNavTab, setMobileNavTab] = useState<"chat" | "voice" | "tools" | "settings">("chat");
+  const [visionHudResult, setVisionHudResult] = useState<VisionFixResult | null>(null);
+  const [pendingWhatsappConfirm, setPendingWhatsappConfirm] = useState<{
+    recipient: string;
+    message: string;
+  } | null>(null);
+
+  useEffect(() => {
+    const onResize = () => {
+      const mobile = window.innerWidth < 768 || isAndroidPlatform;
+      setIsMobileViewport(mobile);
+      if (mobile) {
+        setWorkspaceMode((prev) => (prev === "workshop" ? "chat" : prev));
+      }
+    };
+    onResize();
+    window.addEventListener("resize", onResize);
+    return () => window.removeEventListener("resize", onResize);
+  }, [isAndroidPlatform]);
   const [workshopSubTab, setWorkshopSubTab] = useState<"viewport" | "tools" | "satellite" | "team">("viewport");
   const [activeWorkshopBuild, setActiveWorkshopBuild] = useState<WorkshopBuildState | null>(null);
 
@@ -618,19 +646,49 @@ export default function App() {
     }
   };
 
+  const handleSendMessageRef = useRef<((textToSend?: string, screenB64?: string) => Promise<void>) | null>(null);
+  const lastVoiceDraftRef = useRef<string>("");
+
   // Main Prompt Box Live Tamil Voice Discussion ("Stop Discussion" -> Text Flow)
   const {
     hudState: mainVoiceState,
     isListening: mainVoiceListening,
     liveTranscript: mainVoiceTranscript,
     waveformLevel: mainWaveformLevel,
+    continuousMode,
+    setContinuousMode,
+    rearmAfterTts,
     toggleTamilListening: toggleMainVoiceDiscussion,
     stopDiscussionAndFinalize,
     interruptAndBargeIn,
   } = useAngelVoice({
+    onListeningStart: () => {
+      if (lastVoiceDraftRef.current) {
+        const draftToClear = lastVoiceDraftRef.current.trim();
+        lastVoiceDraftRef.current = "";
+        setInput((prev) => (prev.trim() === draftToClear ? "" : prev));
+      }
+    },
     onTranscriptFinalized: (finalText) => {
-      if (finalText) {
-        setInput((prev) => (prev ? `${prev} ${finalText}`.trim() : finalText));
+      const cleanNew = finalText.trim();
+      if (cleanNew) {
+        setInput((prev) => {
+          const cleanPrev = prev.trim();
+          const next = !cleanPrev
+            ? cleanNew
+            : cleanPrev === cleanNew || cleanPrev.endsWith(cleanNew)
+              ? cleanPrev
+              : `${cleanPrev} ${cleanNew}`.trim();
+          lastVoiceDraftRef.current = next;
+          return next;
+        });
+      }
+    },
+    onAutoSend: (finalText) => {
+      const cleanNew = finalText.trim();
+      if (cleanNew) {
+        lastVoiceDraftRef.current = "";
+        handleSendMessageRef.current?.(cleanNew);
       }
     },
   });
@@ -645,10 +703,7 @@ export default function App() {
     }
 
     if (mainVoiceListening) {
-      const finalized = stopDiscussionAndFinalize();
-      if (finalized) {
-        setInput((prev) => (prev ? `${prev} ${finalized}`.trim() : finalized));
-      }
+      stopDiscussionAndFinalize();
     } else {
       toggleMainVoiceDiscussion();
     }
@@ -700,6 +755,101 @@ export default function App() {
       return;
     }
 
+    // Continuous Conversation Mode Wake / Exit Triggers
+    if (
+      /\b(hey\s*angel,?\s*keep\s*talking|angel\s*keep\s*talking|keep\s*talking|continue\s*listening)\b|என்னோட\s*தொடர்ந்து\s*பேசிட்டு\s*இரு|தொடர்ந்து\s*பேசிட்டு\s*இரு|தொடர்ந்து\s*பேசு|தொடர்ந்து\s*கேளு|நான்\s*பேசுறத\s*கேளு|ஏஞ்சல்\s*தொடர்ந்து\s*பேசு/i.test(
+        prompt
+      )
+    ) {
+      setContinuousMode(true);
+    } else if (/\b(stop\s*talking|angel\s*stop)\b|போதும்\s*ஏஞ்சல்|போதும்|நிறுத்து/i.test(prompt)) {
+      setContinuousMode(false);
+    }
+
+    // Screen Context & Vision Assistant triggers
+    if (
+      /இந்த\s*ஸ்கிரீனைப்\s*பார்|இந்த கோடு எரரைச் சரிசெய்|ஸ்கிரீன்.*(?:விளக்கு|பார்)|\b(look at (?:my )?screen|fix this error|explain this screen|what is on my screen)\b/i.test(
+        prompt
+      )
+    ) {
+      const visionUserMsg: ChatMessage = {
+        id: `user_${Date.now()}`,
+        role: "user",
+        text: prompt,
+        timestamp: formattedTime,
+      };
+      setMessages((prev) => [...prev, visionUserMsg]);
+      setIsProcessing(true);
+      try {
+        const b64 = screenB64 || (await invoke<string>("capture_screen_base64"));
+        const analysis = await brain.askGemini(prompt, { screenBase64: b64, skipCache: true });
+        setVisionHudResult({ prompt, answer: analysis, timestamp: formattedTime });
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `assistant_${Date.now() + 1}`,
+            role: "assistant",
+            text: analysis,
+            actionExecuted: "Screen Vision Assistant",
+            timestamp: formattedTime,
+          },
+        ]);
+        if (!voiceMuted) {
+          voiceRef.current?.speak(analysis, () => setSpeaking(true), () => {
+            setSpeaking(false);
+            rearmAfterTts();
+          });
+        }
+      } catch (err: any) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `assistant_${Date.now() + 1}`,
+            role: "assistant",
+            text: `Screen capture failed: ${err?.message || err}`,
+            timestamp: formattedTime,
+          },
+        ]);
+      } finally {
+        setIsProcessing(false);
+      }
+      return;
+    }
+
+    // n8n WhatsApp Voice Automation trigger
+    const taWhatsappMatch = prompt.match(/WhatsApp-?ல\s+(.+?)-?க்கு\s+(.+?)\s*(அனுப்பு|சென்ட்\s*பண்ணு)/i);
+    const enWhatsappMatch = prompt.match(/send\s+whatsapp\s+(?:message\s+)?to\s+([^\s:]+(?:\s+[^\s:]+)?)\s*(?:saying|:|-)?\s*(.+)/i);
+    if (taWhatsappMatch || enWhatsappMatch || /\bsend\s+whatsapp\s+message\b/i.test(prompt)) {
+      const recipient = (taWhatsappMatch?.[1] || enWhatsappMatch?.[1] || "Contact").trim();
+      const message = (taWhatsappMatch?.[2] || enWhatsappMatch?.[2] || prompt).trim();
+      if (!(localStorage.getItem("angel_n8n_webhook_url") || "").trim()) {
+        setMessages((prev) => [
+          ...prev,
+          { id: `user_${Date.now()}`, role: "user", text: prompt, timestamp: formattedTime },
+          {
+            id: `assistant_${Date.now() + 1}`,
+            role: "assistant",
+            text: "WhatsApp அனுப்ப n8n Webhook URL அமைக்கப்படவில்லை. Settings & Support-ல் உள்ள n8n WhatsApp Webhook URL புலத்தில் உங்கள் Webhook URL-ஐ ஒட்டவும்.",
+            timestamp: formattedTime,
+          },
+        ]);
+        return;
+      }
+      setPendingWhatsappConfirm({ recipient, message });
+      setMessages((prev) => [
+        ...prev,
+        { id: `user_${Date.now()}`, role: "user", text: prompt, timestamp: formattedTime },
+        {
+          id: `assistant_${Date.now() + 1}`,
+          role: "assistant",
+          text: `WhatsApp-ல ${recipient}-க்கு "${message}" அனுப்பலாமா? கீழே Confirm செய்யவும்.`,
+          actionExecuted: "n8n WhatsApp Confirmation",
+          timestamp: formattedTime,
+        },
+      ]);
+      return;
+    }
+
     // On-Demand CyberShield / Child Safety trigger
     if (/\b(multi-?country\s*vpn|ad-?block|cybershield|os\s*doctor)\b/i.test(prompt)) {
       handleLaunchCyberShieldSuite();
@@ -709,8 +859,12 @@ export default function App() {
     }
 
     // Phase 3 Conversational Intent Router: spawn dedicated Acrylic Studio sub-window if matched
+    const photoEnhanceIntent =
+      /colori[sz]e\s*(?:a\s*)?(?:black\s*and\s*white\s*)?photo|black\s*and\s*white\s*photo.*colou?r|photo\s*quality\s*(?:increase|improve)|image\s*quality\s*(?:increase|improve)|quality\s*upscale|enhance.*(?:photo|image)|பிளாக்.*ஒயிட்.*போட்டோ.*கலர/i.test(
+        prompt
+      );
     const studioIntent = detectStudioIntent(prompt);
-    if (studioIntent.matched && studioIntent.studioType) {
+    if (studioIntent.matched && studioIntent.studioType && !photoEnhanceIntent) {
       spawnStudio(studioIntent.studioType, prompt).catch(() => {});
     }
 
@@ -773,6 +927,40 @@ export default function App() {
       ]);
       setIsProcessing(false);
       voiceRef.current?.speak(confirmMsg, () => setSpeaking(true), () => setSpeaking(false));
+      return;
+    }
+
+    if (photoEnhanceIntent) {
+      try {
+        await spawnStudio("anycraft", prompt);
+        const studioReply =
+          "நிச்சயமாக! உங்கள் கருப்பு-வெள்ளை புகைப்படத்தை வண்ணமயமாக்கவும் (Colorize), தரத்தை உயர்த்தவும் (HD Enhance) AnyCraft Photo Studio-வைத் திறந்துள்ளேன். அங்கே படத்தை அப்லோட் செய்யுங்கள்.";
+        setMessages([
+          ...updatedUserMsgs,
+          {
+            id: assistantMsgId,
+            role: "assistant",
+            text: studioReply,
+            actionExecuted: "AnyCraft Photo Studio Launched",
+            timestamp: formattedTime,
+          },
+        ]);
+        setIsProcessing(false);
+        if (!voiceMuted) {
+          voiceRef.current?.speak(studioReply, () => setSpeaking(true), () => setSpeaking(false));
+        }
+      } catch (error: any) {
+        setMessages([
+          ...updatedUserMsgs,
+          {
+            id: assistantMsgId,
+            role: "assistant",
+            text: `AnyCraft Photo Studio-வைத் திறக்க முடியவில்லை: ${error?.message || error}`,
+            timestamp: formattedTime,
+          },
+        ]);
+        setIsProcessing(false);
+      }
       return;
     }
 
@@ -1208,7 +1396,7 @@ export default function App() {
       }
 
       // 0.5 True Action & Automation Engine (Weather/Reminders Card, Code/Mini-App Builder, App Co-Pilot)
-      const actionResult = await executeActionIntent(prompt);
+      const actionResult = await executeActionIntent(prompt, workspaceMode);
       if (actionResult.handled) {
         const actionMsgs = [
           ...updatedUserMsgs,
@@ -1229,7 +1417,10 @@ export default function App() {
             return sUpdated;
           });
         }
-        voiceRef.current?.speak(actionResult.replyText, () => setSpeaking(true), () => setSpeaking(false));
+        voiceRef.current?.speak(actionResult.replyText, () => setSpeaking(true), () => {
+          setSpeaking(false);
+          rearmAfterTts();
+        });
         return;
       }
 
@@ -1544,7 +1735,10 @@ NEVER produce any Python (.py) code or dependencies.`;
             voiceRef.current?.speak(
               firstSentence,
               () => setSpeaking(true),
-              () => setSpeaking(false),
+              () => {
+                setSpeaking(false);
+                rearmAfterTts();
+              },
               { turnId: assistantMsgId, isFirstSentence: true }
             );
           }
@@ -1575,7 +1769,10 @@ NEVER produce any Python (.py) code or dependencies.`;
         voiceRef.current?.speak(
           fullReply,
           () => setSpeaking(true),
-          () => setSpeaking(false),
+          () => {
+            setSpeaking(false);
+            rearmAfterTts();
+          },
           { turnId: assistantMsgId }
         );
       }
@@ -1597,6 +1794,7 @@ NEVER produce any Python (.py) code or dependencies.`;
       setIsProcessing(false);
     }
   };
+  handleSendMessageRef.current = handleSendMessage;
 
   // Clear / New Chat & Session Reset
   const handleNewChat = () => {
@@ -1728,14 +1926,14 @@ NEVER produce any Python (.py) code or dependencies.`;
 
   return (
     <div
-      className={`h-screen w-screen flex select-none overflow-hidden font-sans relative transition-colors duration-300 ${
+      className={`h-[100dvh] w-screen flex select-none overflow-hidden font-sans relative transition-colors duration-300 ${
         dashboardTheme === "light"
           ? "bg-slate-100 text-slate-900"
           : "bg-[#030508] text-white"
       }`}
     >
-      {/* 1. AMBIENT 3D SATELLITE EARTH BACKGROUND LAYER (Paused in Local Eco Mode) */}
-      {!ecoMode && (
+      {/* 1. AMBIENT 3D SATELLITE EARTH BACKGROUND LAYER (Paused in Local Eco Mode & Mobile) */}
+      {!ecoMode && !isMobileViewport && (
         <div
           className="fixed inset-0 z-0 pointer-events-none overflow-hidden transition-opacity duration-300"
           style={{ opacity: earthOpacity }}
@@ -1744,23 +1942,25 @@ NEVER produce any Python (.py) code or dependencies.`;
         </div>
       )}
 
-      {/* 2. LEFT COLLAPSIBLE SIDEBAR */}
-      <GeminiSidebar
-        collapsed={sidebarCollapsed}
-        onToggleCollapse={() => setSidebarCollapsed(!sidebarCollapsed)}
-        onNewChat={handleNewChat}
-        onOpenMenu={() => setActiveModal({ type: "menu", tab: "general" })}
-        onSelectPrompt={(p) => handleSendMessage(p)}
-        onOpenWorkshop={() => setWorkspaceMode("workshop")}
-        onOpenLibrary={() => setShowLibraryModal(true)}
-        onOpenSearch={() => setShowSearchModal(true)}
-        onOpenAccountModal={() => setShowAccountModal(true)}
-        userName={workspaceProfile.fullName}
-        userSubtitle={isSignedInSession ? `${workspaceProfile.email}` : "Sovereign • Local"}
-        sessions={sessions}
-        currentChatId={currentSessionId}
-        onSelectSession={handleSelectSession}
-      />
+      {/* 2. LEFT COLLAPSIBLE SIDEBAR (Desktop only) */}
+      {!isMobileViewport && (
+        <GeminiSidebar
+          collapsed={sidebarCollapsed}
+          onToggleCollapse={() => setSidebarCollapsed(!sidebarCollapsed)}
+          onNewChat={handleNewChat}
+          onOpenMenu={() => setActiveModal({ type: "menu", tab: "general" })}
+          onSelectPrompt={(p) => handleSendMessage(p)}
+          onOpenWorkshop={() => setWorkspaceMode("workshop")}
+          onOpenLibrary={() => setShowLibraryModal(true)}
+          onOpenSearch={() => setShowSearchModal(true)}
+          onOpenAccountModal={() => setShowAccountModal(true)}
+          userName={workspaceProfile.fullName}
+          userSubtitle={isSignedInSession ? `${workspaceProfile.email}` : "Sovereign • Local"}
+          sessions={sessions}
+          currentChatId={currentSessionId}
+          onSelectSession={handleSelectSession}
+        />
+      )}
 
       {/* 3. MAIN WORKSPACE */}
       <div className="flex-1 flex flex-col h-full overflow-hidden relative z-10">
@@ -1783,14 +1983,16 @@ NEVER produce any Python (.py) code or dependencies.`;
 
           {/* Right actions (Clean & Uncluttered Core Session/Window Controls) */}
           <div className="flex items-center gap-2">
-            {/* Get App Companion Button */}
-            <button
-              onClick={() => setShowGetAppModal(true)}
-              className="px-3 py-1.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 flex items-center gap-1.5 transition"
-            >
-              <Smartphone size={14} className="text-cyan-400" />
-              <span className="hidden sm:inline">Get app</span>
-            </button>
+            {/* Get App Companion Button (Desktop only) */}
+            {!isMobileViewport && (
+              <button
+                onClick={() => setShowGetAppModal(true)}
+                className="px-3 py-1.5 rounded-full bg-white/5 hover:bg-white/10 border border-white/10 text-xs font-semibold text-slate-200 flex items-center gap-1.5 transition"
+              >
+                <Smartphone size={14} className="text-cyan-400" />
+                <span className="hidden sm:inline">Get app</span>
+              </button>
+            )}
 
             {/* Turn on Temporary Chat Compact Icon Button with Tooltip */}
             <div className="relative group">
@@ -1833,23 +2035,25 @@ NEVER produce any Python (.py) code or dependencies.`;
               </div>
             </div>
 
-            {/* Window controls */}
-            <div className="flex items-center gap-1 pl-2 border-l border-white/10">
-              <button
-                onClick={handleMinimize}
-                title="Minimize to System Tray"
-                className="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white transition"
-              >
-                <Minus size={15} />
-              </button>
-              <button
-                onClick={handleClose}
-                title="Close Angel AI"
-                className="p-1.5 rounded-lg hover:bg-rose-600 text-slate-400 hover:text-white transition"
-              >
-                <X size={15} />
-              </button>
-            </div>
+            {/* Window controls (Desktop only) */}
+            {!isMobileViewport && (
+              <div className="flex items-center gap-1 pl-2 border-l border-white/10">
+                <button
+                  onClick={handleMinimize}
+                  title="Minimize to System Tray"
+                  className="p-1.5 rounded-lg hover:bg-white/10 text-slate-400 hover:text-white transition"
+                >
+                  <Minus size={15} />
+                </button>
+                <button
+                  onClick={handleClose}
+                  title="Close Angel AI"
+                  className="p-1.5 rounded-lg hover:bg-rose-600 text-slate-400 hover:text-white transition"
+                >
+                  <X size={15} />
+                </button>
+              </div>
+            )}
           </div>
         </header>
 
@@ -2008,6 +2212,67 @@ NEVER produce any Python (.py) code or dependencies.`;
                       ))}
                     </div>
 
+                    {pendingWhatsappConfirm && (
+                      <div className="p-3 rounded-2xl bg-emerald-950/60 border border-emerald-400/50 flex flex-wrap items-center justify-between gap-2 text-xs">
+                        <div className="text-emerald-100">
+                          WhatsApp via n8n → <strong>{pendingWhatsappConfirm.recipient}</strong>: "{pendingWhatsappConfirm.message}"
+                        </div>
+                        <div className="flex gap-2">
+                          <button
+                            type="button"
+                            onClick={async () => {
+                              const payload = pendingWhatsappConfirm;
+                              setPendingWhatsappConfirm(null);
+                              const webhookUrl = localStorage.getItem("angel_n8n_webhook_url") || "";
+                              try {
+                                const res = await invoke<string>("send_n8n_whatsapp_webhook", {
+                                  webhookUrl,
+                                  recipient: payload.recipient,
+                                  message: payload.message,
+                                });
+                                setMessages((prev) => [
+                                  ...prev,
+                                  {
+                                    id: `assistant_${Date.now()}`,
+                                    role: "assistant",
+                                    text: `✅ ${res}`,
+                                    actionExecuted: "n8n WhatsApp Sent",
+                                    timestamp: formattedTime,
+                                  },
+                                ]);
+                              } catch (err: any) {
+                                setMessages((prev) => [
+                                  ...prev,
+                                  {
+                                    id: `assistant_${Date.now()}`,
+                                    role: "assistant",
+                                    text: `⚠️ ${err?.message || err}`,
+                                    timestamp: formattedTime,
+                                  },
+                                ]);
+                              }
+                            }}
+                            className="px-3 py-1 rounded-lg bg-emerald-500 text-slate-950 font-bold"
+                          >
+                            Confirm & Send
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setPendingWhatsappConfirm(null)}
+                            className="px-3 py-1 rounded-lg bg-white/10 text-slate-200"
+                          >
+                            Cancel
+                          </button>
+                        </div>
+                      </div>
+                    )}
+
+                    {visionHudResult && (
+                      <Suspense fallback={null}>
+                        <VisionFixHUD result={visionHudResult} onClose={() => setVisionHudResult(null)} />
+                      </Suspense>
+                    )}
+
                     {pendingWinMod && (
                       <div className="p-3 rounded-xl bg-amber-950/50 border border-amber-400/50 flex flex-wrap items-center justify-between gap-2 text-xs">
                         <div className="text-amber-200">
@@ -2092,7 +2357,25 @@ NEVER produce any Python (.py) code or dependencies.`;
           )}
 
           {/* 4. RAISED TRANSLUCENT ACRYLIC PROMPT COMPOSER */}
-          <div className="w-full max-w-3xl mx-auto mt-auto pt-2 mb-10 pb-8 space-y-2.5">
+          <div className={`w-full max-w-3xl mx-auto mt-auto pt-2 space-y-2.5 ${isMobileViewport ? "mb-2 pb-2" : "mb-10 pb-8"}`}>
+            {continuousMode && (
+              <div className="flex items-center justify-center">
+                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-400/30 text-emerald-200 text-[11px] font-medium">
+                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+                  <span>Continuous Talk Active</span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setContinuousMode(false);
+                      if (mainVoiceListening) stopDiscussionAndFinalize();
+                    }}
+                    className="ml-1 px-1.5 py-0.5 rounded-full bg-rose-500/70 hover:bg-rose-500 text-white text-[9px] font-bold transition"
+                  >
+                    Stop
+                  </button>
+                </div>
+              </div>
+            )}
             {/* CLEAN MINIMAL PROMPT BOX */}
             <div className="rounded-3xl bg-white/[0.04] border border-white/15 backdrop-blur-2xl shadow-[0_8px_40px_rgba(0,0,0,0.65)] px-4 py-3 flex flex-col gap-2 relative">
               {/* Top / Main Area: Clean auto-expanding text input (live Tamil voice streams directly here) */}
@@ -2100,13 +2383,14 @@ NEVER produce any Python (.py) code or dependencies.`;
                 rows={1}
                 placeholder={
                   mainVoiceListening
-                    ? "தமிழில் பேசுங்கள்... (Listening ta-IN)"
+                    ? "இப்போது பேசுங்கள் / Speak now..."
                     : mainVoiceState === "Converting to Text"
                     ? "Converting to Text..."
                     : "Ask Angel AI"
                 }
                 value={mainVoiceListening ? mainVoiceTranscript || input : input}
                 onChange={(e) => {
+                  lastVoiceDraftRef.current = "";
                   setInput(e.target.value);
                   e.target.style.height = "auto";
                   e.target.style.height = `${Math.min(144, e.target.scrollHeight)}px`;
@@ -2322,13 +2606,19 @@ NEVER produce any Python (.py) code or dependencies.`;
                   onClick={handleToggleMicrophone}
                   style={mainVoiceListening || listening ? { transform: `scale(${1 + Math.min(0.18, mainWaveformLevel * 0.18)})` } : undefined}
                   title={mainVoiceListening ? "Stop Discussion & Convert to Text" : "Start Tamil Voice Discussion"}
-                  className={`p-2 rounded-full border transition flex items-center justify-center shrink-0 ${
+                  className={`rounded-full border transition flex items-center justify-center shrink-0 ${
+                    isMobileViewport ? "w-11 h-11 p-2.5" : "p-2"
+                  } ${
                     mainVoiceListening || listening
                       ? "bg-rose-500/85 border-rose-300 text-white shadow-[0_0_15px_rgba(244,63,94,0.6)]"
                       : "bg-white/10 border-white/10 hover:bg-white/20 text-slate-200"
                   }`}
                 >
-                  {mainVoiceListening || listening ? <Square size={14} fill="currentColor" /> : <Mic size={16} />}
+                  {mainVoiceListening || listening ? (
+                    <Square size={isMobileViewport ? 16 : 14} fill="currentColor" />
+                  ) : (
+                    <Mic size={isMobileViewport ? 19 : 16} />
+                  )}
                 </button>
 
                 {/* Send Prompt Button */}
@@ -2337,9 +2627,11 @@ NEVER produce any Python (.py) code or dependencies.`;
                   onClick={() => handleSendMessage()}
                   disabled={!input.trim() || isProcessing}
                   title="Send message"
-                  className="p-2 rounded-full bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 font-bold transition flex items-center justify-center shrink-0"
+                  className={`rounded-full bg-cyan-500 hover:bg-cyan-400 disabled:opacity-40 text-slate-950 font-bold transition flex items-center justify-center shrink-0 ${
+                    isMobileViewport ? "w-11 h-11 p-2.5" : "p-2"
+                  }`}
                 >
-                  <Send size={15} />
+                  <Send size={isMobileViewport ? 18 : 15} />
                 </button>
                 </div>
               </div>
@@ -2379,6 +2671,71 @@ NEVER produce any Python (.py) code or dependencies.`;
               </div>
             </div>
         </main>
+
+        {/* MOBILE BOTTOM NAVIGATION BAR */}
+        {isMobileViewport && (
+          <nav
+            aria-label="Mobile Navigation"
+            className="shrink-0 bg-slate-950/85 border-t border-white/10 backdrop-blur-2xl px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] grid grid-cols-4 gap-1 z-30"
+          >
+            <button
+              type="button"
+              onClick={() => {
+                setMobileNavTab("chat");
+                setWorkspaceMode("chat");
+              }}
+              className={`flex flex-col items-center justify-center py-1.5 rounded-xl text-[11px] font-semibold transition ${
+                mobileNavTab === "chat" ? "text-cyan-300 bg-cyan-500/15" : "text-slate-400 hover:text-white"
+              }`}
+            >
+              <MessageSquare size={18} />
+              <span className="mt-0.5">Chat</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileNavTab("voice");
+                handleToggleMicrophone();
+              }}
+              className={`flex flex-col items-center justify-center py-1.5 rounded-xl text-[11px] font-semibold transition ${
+                mainVoiceListening || listening
+                  ? "text-rose-300 bg-rose-500/20 ring-1 ring-rose-500/60"
+                  : mobileNavTab === "voice"
+                    ? "text-cyan-300 bg-cyan-500/15"
+                    : "text-slate-400 hover:text-white"
+              }`}
+            >
+              <Mic size={18} className={mainVoiceListening || listening ? "animate-pulse text-rose-400" : ""} />
+              <span className="mt-0.5">{mainVoiceListening || listening ? "Stop" : "Voice"}</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileNavTab("tools");
+                setShowToolsSuite(true);
+              }}
+              className={`flex flex-col items-center justify-center py-1.5 rounded-xl text-[11px] font-semibold transition ${
+                mobileNavTab === "tools" ? "text-cyan-300 bg-cyan-500/15" : "text-slate-400 hover:text-white"
+              }`}
+            >
+              <Wrench size={18} />
+              <span className="mt-0.5">Tools</span>
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setMobileNavTab("settings");
+                setActiveModal({ type: "menu", tab: "general" });
+              }}
+              className={`flex flex-col items-center justify-center py-1.5 rounded-xl text-[11px] font-semibold transition ${
+                mobileNavTab === "settings" ? "text-cyan-300 bg-cyan-500/15" : "text-slate-400 hover:text-white"
+              }`}
+            >
+              <Settings size={18} />
+              <span className="mt-0.5">Settings</span>
+            </button>
+          </nav>
+        )}
       </div>
 
       {/* Focused Satellite Map, Camera & Current Location Weather View (On-Demand) */}

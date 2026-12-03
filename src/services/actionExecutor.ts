@@ -251,7 +251,10 @@ const TAMIL_RIDDLES: Array<{ q: string; clue: string; a: string }> = [
 
 let lastRiddleIndex = -1;
 
-export async function executeActionIntent(prompt: string): Promise<ActionExecutionResult> {
+export async function executeActionIntent(
+  prompt: string,
+  workspaceMode: "chat" | "task" | "workshop" = "chat"
+): Promise<ActionExecutionResult> {
   const trimmed = prompt.trim();
   const lower = trimmed.toLowerCase();
 
@@ -303,11 +306,15 @@ export async function executeActionIntent(prompt: string): Promise<ActionExecuti
     };
   }
 
-  // 2. Direct Code / Mini-App Builder Trigger
+  // 2. Direct Code / Mini-App Builder Trigger (restricted to Task mode or explicit "create a mini app" / "build an app")
+  const isExplicitMiniAppCommand = /^(create\s+a\s+mini\s+app|build\s+an?\s+app)\b/i.test(trimmed);
+  const allowMiniAppBuilder = workspaceMode === "task" || isExplicitMiniAppCommand;
   const isCodeBuilder =
-    /\b(create|build|generate|make)\s+(a|an)?\s*(calculator|timer|stopwatch|todo|to-do|checklist|counter|mini[- ]?app|widget|component)\b/i.test(
+    allowMiniAppBuilder &&
+    (/\b(create|build|generate|make)\s+(a|an)?\s*(calculator|timer|stopwatch|todo|to-do|checklist|counter|mini[- ]?app|widget|component|app)\b/i.test(
       lower
-    ) || /கால்குலேட்டர்|கிரியேட் பண்ணு|உருவாக்கு/.test(trimmed);
+    ) ||
+      /கால்குலேட்டர்|கிரியேட் பண்ணு|உருவாக்கு/.test(trimmed));
 
   if (isCodeBuilder) {
     const tpl = buildGeneratedTemplate(lower);

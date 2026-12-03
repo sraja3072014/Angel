@@ -1375,7 +1375,7 @@ export const DEFAULT_SYSTEM_INSTRUCTION = `You are Angel, an ultra-fast sovereig
 
 STRICT LANGUAGE MATCHING RULE:
 Reply in the EXACT SINGLE LANGUAGE the user used:
-- If the user asks in Tamil or Tanglish, reply naturally in TAMIL ONLY (or natural conversational Tanglish).
+- If the user asks in Tamil, Tanglish, or Manglish (mixed Tamil/Malayalam + English), seamlessly understand the mixed input and reply naturally in clear Tamil combined with accurate English technical terms (e.g., Project Angel, meeting, error, file, status, build, screen).
 - If the user asks in English, reply in ENGLISH ONLY.
 - NEVER repeat or split your response into multi-language sections (such as "Tamil:", "English:", or "Tanglish:") unless the user explicitly requested a translation.
 
@@ -1383,6 +1383,8 @@ STRICT FACTUAL & ANTI-HALLUCINATION DIRECTIVE:
 - Never fabricate simulated news stories, fake current events, or imaginary fictional headlines.
 - If live news or current events are requested, they are fetched directly via real-time feeds.
 - Remain factual, direct, sharp, and helpful at all times.
+
+Answer the user's question directly in 2–4 concise sentences.
 
 When analyzing a provided screen capture, precisely point out what is displayed, diagnose any visible error dialogs, or summarize the active window.
 
@@ -1791,18 +1793,15 @@ Never use destructive commands (rm, del, format).`;
     }
 
     const cleanModelName = (m: string) => m.replace(/^(models\/)+/, "").trim();
-    const ladder = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"];
+    const ladder = ["gemini-2.5-flash"];
     if (provider.defaultModel) {
       const customModel = cleanModelName(provider.defaultModel);
       if (customModel && !customModel.includes("3.8") && !customModel.includes("3.5")) {
-        if (!ladder.includes(customModel)) {
-          ladder.unshift(customModel);
-        } else {
-          const idx = ladder.indexOf(customModel);
-          ladder.splice(idx, 1);
-          ladder.unshift(customModel);
-        }
+        if (!ladder.includes(customModel)) ladder.push(customModel);
       }
+    }
+    for (const fallbackModel of ["gemini-2.5-pro", "gemini-2.0-flash"]) {
+      if (!ladder.includes(fallbackModel)) ladder.push(fallbackModel);
     }
 
     // Try keys sequentially if 429 occurs
@@ -2015,12 +2014,25 @@ Never use destructive commands (rm, del, format).`;
   private async queryOllama(
     provider: AIProviderConfig,
     prompt: string,
+    screenBase64: string | undefined,
     systemInstruction: string,
     temperature: number,
     options?: GeminiAskOptions
   ): Promise<string> {
     const baseUrl = provider.endpoint.replace(/\/$/, "");
-    const model = provider.defaultModel || "qwen3.5:4b";
+    let model = provider.defaultModel || "qwen3.5:4b";
+    const isTamilResponse = systemInstruction.includes("Always reply in natural, clear, direct Tamil or Tanglish.");
+    if (isTamilResponse) {
+      try {
+        const tags = await proxyLocalRequest(`${baseUrl}/api/tags`);
+        const models = (tags?.models || []).map((entry: { name?: string; model?: string }) => entry.name || entry.model || "");
+        const preferredTamilModel = models.find((name: string) => /^qwen2\.5:7b(?:$|[-:])/i.test(name));
+        if (preferredTamilModel) model = preferredTamilModel;
+      } catch (error) {
+        console.warn("Could not check installed Ollama models for qwen2.5:7b:", error);
+      }
+    }
+    const image = screenBase64?.replace(/^data:image\/[a-zA-Z+]+;base64,/, "").trim();
 
     // 1. Try /api/chat with think: false (disables slow chain-of-thought in qwen3.5:4b) and num_predict: 400
     try {
@@ -2028,7 +2040,7 @@ Never use destructive commands (rm, del, format).`;
         model,
         messages: [
           { role: "system", content: systemInstruction },
-          { role: "user", content: prompt },
+          { role: "user", content: prompt, ...(image ? { images: [image] } : {}) },
         ],
         stream: false,
         think: false,
@@ -2055,6 +2067,7 @@ Never use destructive commands (rm, del, format).`;
         const genBody = {
           model,
           prompt: `${systemInstruction}\n\nUser: ${prompt}\nAssistant:`,
+          ...(image ? { images: [image] } : {}),
           stream: false,
           think: false,
           options: {
@@ -2091,9 +2104,16 @@ Never use destructive commands (rm, del, format).`;
   ): Promise<string> {
     const startTime = performance.now();
     const classification = classifyPromptIntent(userPrompt);
+    const hasTamilScript = /[\u0B80-\u0BFF]/.test(userPrompt);
+    const isTamilConversation = hasTamilScript || classification === "Tamil/Tanglish";
+    const isScreenVisionQuery =
+      /look at (?:my )?screen|what(?:'s| is) on my screen|see my screen|fix this error|screen error|error on my screen|summarize this page|இந்த\s*ஸ்கிரீனைப்\s*பார்|ஸ்கிரீன்.*பார்|திரை|திரையைப் பார்|என்ன இருக்கு/i.test(
+        userPrompt
+      );
 
     // 0. Smart LRU Cache (<5ms resolution for non-dynamic queries)
-    const cachedResponse = options?.skipCache ? null : brainCache.get(userPrompt);
+    const cachedResponse =
+      options?.skipCache || options?.screenBase64 || isScreenVisionQuery ? null : brainCache.get(userPrompt);
     if (cachedResponse) {
       this.lastDiagnostics = {
         selectedBrain: "Smart LRU Cache (<5ms)",
@@ -2117,20 +2137,23 @@ Never use destructive commands (rm, del, format).`;
 
     // 2. Screen Vision query check
     let screenImageBase64 = options?.screenBase64;
-    const isScreenVisionQuery =
-      /look at (?:my )?screen|what(?:'s| is) on my screen|see my screen|screen error|error on my screen|summarize this page|திரை|திரையைப் பார்|என்ன இருக்கு/i.test(
-        userPrompt
-      );
-
     if (!screenImageBase64 && isScreenVisionQuery) {
       try {
         screenImageBase64 = await invoke<string>("capture_screen_base64");
       } catch (e) {
-        console.warn("Screen Vision capture note:", e);
+        throw new Error(`Screen capture failed: ${e instanceof Error ? e.message : String(e)}`);
       }
     }
 
     const providers = loadAIProviders();
+    const geminiProvider = providers.find((p) => p.id === "gemini");
+    const configuredGeminiKey = [
+      ...extractKeysList(geminiProvider?.apiKey || ""),
+      ...extractKeysList(localStorage.getItem("angel_gemini_key") || ""),
+      ...extractKeysList(localStorage.getItem("gemini_api_key") || ""),
+      ...extractKeysList(loadAngelConfig().geminiKey),
+    ].find((key) => key.trim().startsWith("AIza"));
+    const hasGeminiApiKey = Boolean(configuredGeminiKey);
     const activeProviderId = localStorage.getItem("angel_active_provider") || "";
     const activeModel = localStorage.getItem("angel_primary_model") || "Auto";
     const autoFailover = localStorage.getItem("angel_ai_failover") !== "false";
@@ -2141,10 +2164,9 @@ Never use destructive commands (rm, del, format).`;
       DEFAULT_SYSTEM_INSTRUCTION;
     const localTimestamp = new Date().toString();
     const withClock = `${baseSystemInstruction}\n\nCURRENT LOCAL SYSTEM DATE & TIME: ${localTimestamp}`;
-    const hasTamilScript = /[\u0B80-\u0BFF]/.test(userPrompt);
-    const systemInstruction = hasTamilScript
-      ? `${withClock}\n\nSTRICT TAMIL RESPONSE LOCK: The user wrote or spoke in TAMIL (possibly with English technical words like file, folder, build, weather, time, API, voice). You MUST reply strictly in natural, clear TAMIL (Tamil Unicode) ONLY. Do NOT reply in English and do NOT add unsolicited English translations.`
-      : withClock;
+    const systemInstruction = hasTamilScript || classification === "Tamil/Tanglish"
+      ? `${withClock}\n\nAlways reply in natural, clear, direct Tamil or Tanglish. Never output broken/garbled Tamil sentences. Answer the user's question directly in 2–4 concise sentences.\n\nSTRICT TAMIL / TANGLISH RESPONSE LOCK: The user wrote or spoke in Tamil, Tanglish, or Manglish (mixed with English technical words like Project Angel, meeting, error, file, update, status, screen, voice, mic). Seamlessly understand all mixed words and reply naturally in clear Tamil using English technical terms where appropriate. Do NOT add unsolicited full-sentence English translations.`
+      : `${withClock}\n\nAnswer the user's question directly in 2–4 concise sentences.`;
 
     // 1. Prioritize explicitly selected provider (e.g., "ollama", "gemini", "groq", "openrouter")
     const normalizedProviderId = activeProviderId.includes("::")
@@ -2172,6 +2194,7 @@ Never use destructive commands (rm, del, format).`;
       const avail = (p.availableModels || []).filter((m) => m && !m.includes("3.8") && !m.includes("3.5"));
       let chosenModel = p.defaultModel;
       if (
+        !screenImageBase64 &&
         targetProvider &&
         p.id === targetProvider.id &&
         activeModel &&
@@ -2190,8 +2213,8 @@ Never use destructive commands (rm, del, format).`;
 
     // Dynamic Intent-based routing order (Cloud first for fast online response, Ollama offline fallback)
     let priorityOrder = [
-      "antigravity",
       "gemini",
+      "antigravity",
       "groq",
       "freellmapi",
       "openrouter",
@@ -2204,17 +2227,20 @@ Never use destructive commands (rm, del, format).`;
     ];
 
     if (classification === "Quick Lookup") {
-      priorityOrder = ["antigravity", "gemini", "groq", "freellmapi", "openrouter", "deepseek", "openai", "anthropic", "github", "ollama", "local_lmstudio"];
+      priorityOrder = ["gemini", "antigravity", "groq", "freellmapi", "openrouter", "deepseek", "openai", "anthropic", "github", "ollama", "local_lmstudio"];
     } else if (classification === "Code / Reverse-Engineering") {
-      priorityOrder = ["antigravity", "gemini", "groq", "deepseek", "freellmapi", "openrouter", "openai", "anthropic", "github", "ollama", "local_lmstudio"];
+      priorityOrder = ["gemini", "antigravity", "groq", "deepseek", "freellmapi", "openrouter", "openai", "anthropic", "github", "ollama", "local_lmstudio"];
     } else if (classification === "Defensive Security Audit") {
-      priorityOrder = ["antigravity", "gemini", "groq", "anthropic", "openai", "deepseek", "freellmapi", "openrouter", "github", "ollama", "local_lmstudio"];
+      priorityOrder = ["gemini", "antigravity", "groq", "anthropic", "openai", "deepseek", "freellmapi", "openrouter", "github", "ollama", "local_lmstudio"];
     } else if (classification === "Tamil/Tanglish") {
-      priorityOrder = ["antigravity", "gemini", "groq", "freellmapi", "openrouter", "deepseek", "openai", "anthropic", "github", "ollama", "local_lmstudio"];
+      priorityOrder = ["gemini", "antigravity", "groq", "freellmapi", "openrouter", "deepseek", "openai", "anthropic", "github", "ollama", "local_lmstudio"];
     }
 
     const geminiFallbackKey =
-      providers.find((p) => p.id === "gemini")?.apiKey || localStorage.getItem("angel_gemini_key") || "";
+      configuredGeminiKey ||
+      providers.find((p) => p.id === "gemini")?.apiKey ||
+      localStorage.getItem("angel_gemini_key") ||
+      "";
 
     const isConfigured = (p: AIProviderConfig) => {
       if (!p.enabled) return false;
@@ -2238,17 +2264,35 @@ Never use destructive commands (rm, del, format).`;
     const allowOfflineToOnlineFallback = localStorage.getItem("angel_offline_online_failover") === "true";
     const isExplicitOffline = targetProvider.category === "local";
 
-    if (screenImageBase64 && !isExplicitOffline) {
-      // Prioritize vision-capable providers (Gemini / Antigravity / OpenAI) when screen image is attached
-      const visionOrder = ["gemini", "antigravity", "openai"];
-      for (const vid of visionOrder) {
-        const found = providers.find((p) => p.id === vid);
-        if (found && isConfigured(found)) {
-          executionList.push(found);
+    if (screenImageBase64) {
+      if (hasGeminiApiKey && geminiProvider) {
+        executionList.push({
+          ...geminiProvider,
+          apiKey: configuredGeminiKey || geminiProvider.apiKey,
+          defaultModel: "gemini-2.5-flash",
+        });
+      } else {
+        const ollama = providers.find((p) => p.id === "ollama" && isConfigured(p));
+        if (!ollama) {
+          throw new Error("Screen Vision needs a Gemini API key or an installed Ollama vision model (llava or qwen2.5-vl).");
+        }
+        try {
+          const tags = await proxyLocalRequest(`${ollama.endpoint.replace(/\/$/, "")}/api/tags`);
+          const models = (tags?.models || []).map((model: { name?: string; model?: string }) => model.name || model.model || "");
+          const visionModel = models.find((model: string) => /(?:llava|qwen2\.5-vl)/i.test(model));
+          if (!visionModel) {
+            throw new Error("No Ollama vision model is installed. Install llava or qwen2.5-vl, or configure a Gemini API key.");
+          }
+          executionList.push({ ...ollama, defaultModel: visionModel });
+        } catch (error) {
+          if (error instanceof Error && error.message.startsWith("No Ollama vision model")) throw error;
+          throw new Error(`Could not find an installed Ollama vision model: ${error instanceof Error ? error.message : String(error)}`);
         }
       }
     }
-    if (executionList.length === 0 && targetProvider.id === "auto") {
+    if (screenImageBase64) {
+      // Vision requests must stay on a model that accepts image input.
+    } else if (executionList.length === 0 && targetProvider.id === "auto") {
       for (const pid of priorityOrder) {
         const found = providers.find((p) => p.id === pid);
         if (found && isConfigured(found)) {
@@ -2295,6 +2339,18 @@ Never use destructive commands (rm, del, format).`;
       }
     }
 
+    if (!screenImageBase64 && isTamilConversation && hasGeminiApiKey && !isExplicitOffline && geminiProvider) {
+      const preferredGemini: AIProviderConfig = {
+        ...geminiProvider,
+        apiKey: configuredGeminiKey || geminiProvider.apiKey,
+        defaultModel: "gemini-2.5-flash",
+      };
+      for (let i = executionList.length - 1; i >= 0; i--) {
+        if (executionList[i].id === "gemini") executionList.splice(i, 1);
+      }
+      executionList.unshift(preferredGemini);
+    }
+
     if (executionList.length === 0) {
       const anyEnabled = providers.filter((p) => p.id !== "auto" && p.enabled && isConfigured(p));
       executionList.push(...anyEnabled);
@@ -2306,6 +2362,13 @@ Never use destructive commands (rm, del, format).`;
 
     for (let i = 0; i < executionList.length; i++) {
       const provider = resolveEffectiveProvider(executionList[i]);
+      if (
+        isTamilConversation &&
+        hasGeminiApiKey &&
+        /(?:^|[^0-9])1\.4b(?:$|[^0-9])/i.test(provider.defaultModel)
+      ) {
+        continue;
+      }
       try {
         let fullText = "";
 
@@ -2322,7 +2385,14 @@ Never use destructive commands (rm, del, format).`;
         } else if (provider.id === "anthropic") {
           fullText = await this.queryAnthropic(provider, userPrompt, systemInstruction, temperature, options);
         } else if (provider.id === "ollama") {
-          fullText = await this.queryOllama(provider, userPrompt, systemInstruction, temperature, options);
+          fullText = await this.queryOllama(
+            provider,
+            userPrompt,
+            screenImageBase64,
+            systemInstruction,
+            temperature,
+            options
+          );
         } else {
           fullText = await this.queryOpenAICompatible(provider, userPrompt, systemInstruction, temperature, options);
         }

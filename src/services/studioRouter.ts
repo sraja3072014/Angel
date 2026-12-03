@@ -20,7 +20,7 @@ export function detectStudioIntent(prompt: string, droppedFilePath?: string): St
   }
 
   if (
-    /remove\s*background|change\s*outfit|inpaint|mask|photo\s*edit|anycraft|பேக்ரவுண்ட்\s*ரிமூவ்|உடை\s*மாற்று/i.test(
+    /remove\s*background|change\s*outfit|inpaint|mask|photo\s*edit|colori[sz]e\s*(?:a\s*)?(?:black\s*and\s*white\s*)?photo|black\s*and\s*white\s*photo.*colou?r|photo\s*quality\s*(?:increase|improve)|image\s*quality\s*(?:increase|improve)|quality\s*upscale|enhance.*(?:photo|image)|anycraft|பேக்ரவுண்ட்\s*ரிமூவ்|உடை\s*மாற்று|பிளாக்.*ஒயிட்.*போட்டோ.*கலர/i.test(
       prompt
     )
   ) {

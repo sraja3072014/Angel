@@ -63,6 +63,10 @@ export class AngelVoiceEngine {
   private isMuted = false;
   private isWakeWordEnabled = false;
 
+  public isCurrentlySpeaking(): boolean {
+    return this.isSpeaking;
+  }
+
   private currentAudio: HTMLAudioElement | null = null;
   private mediaRecorder: MediaRecorder | null = null;
   private audioStream: MediaStream | null = null;

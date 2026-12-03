@@ -640,9 +640,13 @@ export function MenuControlCenterWindow({
   const [cloudConfig, setCloudConfig] = useState<CloudStorageConfig>(loadCloudStorageConfig);
   const [showSupabaseKey, setShowSupabaseKey] = useState<boolean>(false);
   const [showDiscordWebhook, setShowDiscordWebhook] = useState<boolean>(false);
+  const [n8nWebhookUrl, setN8nWebhookUrl] = useState<string>(
+    () => localStorage.getItem("angel_n8n_webhook_url") || ""
+  );
   const [cloudStatus, setCloudStatus] = useState<string>("");
   const [isSyncingSupabase, setIsSyncingSupabase] = useState<boolean>(false);
   const [isTestingDiscord, setIsTestingDiscord] = useState<boolean>(false);
+  const [isTestingN8n, setIsTestingN8n] = useState<boolean>(false);
   const [isBackingUpGithub, setIsBackingUpGithub] = useState<boolean>(false);
   const [isRestoringGithub, setIsRestoringGithub] = useState<boolean>(false);
   const [customVerified, setCustomVerified] = useState<boolean>(false);
@@ -653,6 +657,7 @@ export function MenuControlCenterWindow({
 
   const handleSaveCloudConfig = () => {
     saveCloudStorageConfig(cloudConfig);
+    localStorage.setItem("angel_n8n_webhook_url", n8nWebhookUrl.trim());
     showToast("Cloud & Storage configuration saved successfully.");
     setCloudStatus("Configuration saved and verified locally.");
   };
@@ -686,6 +691,24 @@ export function MenuControlCenterWindow({
       showToast(`Discord Bridge error: ${err?.message || err}`);
     } finally {
       setIsTestingDiscord(false);
+    }
+  };
+
+  const handleTestN8n = async () => {
+    const webhookUrl = n8nWebhookUrl.trim();
+    localStorage.setItem("angel_n8n_webhook_url", webhookUrl);
+    setIsTestingN8n(true);
+    setCloudStatus("Testing n8n WhatsApp webhook...");
+    try {
+      const result = await invoke<string>("test_n8n_webhook", { webhookUrl });
+      setCloudStatus(result);
+      showToast(result);
+    } catch (err: any) {
+      const message = `n8n Webhook error: ${err?.message || err}`;
+      setCloudStatus(message);
+      showToast(message);
+    } finally {
+      setIsTestingN8n(false);
     }
   };
 
@@ -3144,6 +3167,32 @@ export function MenuControlCenterWindow({
                           {showDiscordWebhook ? <EyeOff size={14} /> : <Eye size={14} />}
                         </button>
                       </div>
+                    </div>
+
+                    <div>
+                      <label className="text-[11px] font-semibold text-slate-300 block mb-1">
+                        n8n WhatsApp Webhook URL <span className="text-[10px] text-slate-500">(Settings &amp; Support • POST action=send_whatsapp)</span>
+                      </label>
+                      <input
+                        type="url"
+                        value={n8nWebhookUrl}
+                        onChange={(e) => {
+                          const val = e.target.value;
+                          setN8nWebhookUrl(val);
+                          localStorage.setItem("angel_n8n_webhook_url", val.trim());
+                        }}
+                        placeholder="https://your-n8n-instance/webhook/angel-whatsapp"
+                        className="w-full px-3 py-2 rounded-lg bg-black/40 border border-white/10 text-xs font-mono text-slate-200 focus:outline-none focus:border-cyan-400"
+                      />
+                      <button
+                        type="button"
+                        onClick={handleTestN8n}
+                        disabled={!n8nWebhookUrl.trim() || isTestingN8n}
+                        className="mt-2 px-3.5 py-1.5 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 font-semibold text-xs flex items-center gap-1.5 transition disabled:opacity-50"
+                      >
+                        <Radio size={13} className={isTestingN8n ? "animate-pulse" : ""} />
+                        <span>{isTestingN8n ? "Testing Webhook..." : "Test Webhook"}</span>
+                      </button>
                     </div>
 
                     <div className="grid grid-cols-1 md:grid-cols-2 gap-3">

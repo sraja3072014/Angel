@@ -2,6 +2,46 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { angelVoice } from "../services/voiceEngine";
 import { AngelTamilLiveClient, GoogleLiveStatus, isGoogleLiveModeEnabled, setGoogleLiveModeEnabled, TamilLiveProposal } from "../services/angelTamilLive";
 
+const TANGLISH_TECH_MAP: Array<[RegExp, string]> = [
+  [/ப்ராஜெக்ட்\s*ஏஞ்சல்|பிராஜெக்ட்\s*ஏஞ்சல்/g, "Project Angel"],
+  [/மார்னிங்/g, "morning"],
+  [/மீட்டிங்(-ல|-ல்)?/g, "meeting$1"],
+  [/எரர்/g, "error"],
+  [/ஃபைல்/g, "file"],
+  [/அப்டேட்/g, "update"],
+  [/ஓபன்/g, "open"],
+  [/க்ளோஸ்|குளோஸ்/g, "close"],
+  [/ஸ்டேட்டஸ்/g, "status"],
+  [/ஸ்கிரீன்|ஸ்க்ரீன்/g, "screen"],
+  [/செக்/g, "check"],
+  [/பர்ஃபெக்ட்|பெர்ஃபெக்ட்/g, "perfect"],
+  [/வாய்ஸ்/g, "voice"],
+  [/மைக்/g, "mic"],
+];
+
+function normalizeTanglishTranscript(raw: string): string {
+  let out = raw.trim().replace(/\s+/g, " ");
+  if (!out) return "";
+  for (const [pattern, replacement] of TANGLISH_TECH_MAP) {
+    out = out.replace(pattern, replacement);
+  }
+  return out;
+}
+
+function dedupeRepeatedTranscript(raw: string): string {
+  const clean = raw.trim().replace(/\s+/g, " ");
+  if (!clean) return "";
+  // Collapse exact duplicated halves if speech engine emitted the whole buffer twice
+  const words = clean.split(" ");
+  if (words.length >= 4 && words.length % 2 === 0) {
+    const half = words.length / 2;
+    const firstHalf = words.slice(0, half).join(" ");
+    const secondHalf = words.slice(half).join(" ");
+    if (firstHalf === secondHalf) return firstHalf;
+  }
+  return clean;
+}
+
 export type AngelHudState =
   | "Ready"
   | "Listening (Tamil)"
@@ -13,6 +53,8 @@ export type AngelHudState =
 export interface UseAngelVoiceOptions {
   onProposal?: (proposal: TamilLiveProposal) => void;
   onTranscriptFinalized?: (finalText: string) => void;
+  onAutoSend?: (finalText: string) => void;
+  onListeningStart?: () => void;
   [key: string]: any;
 }
 
@@ -37,6 +79,9 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
   const [samplePlaying, setSamplePlaying] = useState(false);
   const [liveStatus, setLiveStatus] = useState<GoogleLiveStatus>("Fallback / Ready");
   const [googleLiveEnabled, setGoogleLiveEnabledState] = useState<boolean>(() => isGoogleLiveModeEnabled());
+  const [continuousMode, setContinuousMode] = useState<boolean>(false);
+  const continuousModeRef = useRef<boolean>(false);
+  continuousModeRef.current = continuousMode;
 
   useEffect(() => {
     const onLiveStatus = (e: any) => {
@@ -55,8 +100,15 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
   const micRafRef = useRef<number>(0);
   const rafRef = useRef<number>(0);
   const interimTimerRef = useRef<number | null>(null);
+  const vadSilenceTimerRef = useRef<number | null>(null);
+  const stopFlushTimerRef = useRef<number | null>(null);
+  const watchdogTimerRef = useRef<number | null>(null);
+  const manualStopRef = useRef<boolean>(false);
   const finalBufferRef = useRef<string>("");
   const latestTranscriptRef = useRef<string>("");
+  const finalizedIndexSetRef = useRef<Set<number>>(new Set());
+  const lastFinalIndexRef = useRef<number>(-1);
+  const micReadyFiredRef = useRef<boolean>(false);
 
   if (!liveClientRef.current) {
     liveClientRef.current = new AngelTamilLiveClient();
@@ -217,29 +269,69 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
     [options, speakTamil]
   );
 
-  // Stop Discussion -> Convert to Text directly into Main Prompt Box
-  const stopDiscussionAndFinalize = useCallback((): string => {
-    setHudState("Converting to Text");
-    try {
-      recognitionRef.current?.stop();
-    } catch {}
-    recognitionRef.current = null;
-    if (interimTimerRef.current) {
-      window.clearTimeout(interimTimerRef.current);
-      interimTimerRef.current = null;
-    }
-    setIsListening(false);
-    stopWaveformLoop();
+  // Stop Discussion -> Flush trailing interim words (250ms on manual Stop) & Convert to Text
+  const stopDiscussionAndFinalize = useCallback(
+    (immediate = false, autoSendIfContinuous = false): string => {
+      setHudState("Converting to Text");
+      if (stopFlushTimerRef.current) {
+        window.clearTimeout(stopFlushTimerRef.current);
+        stopFlushTimerRef.current = null;
+      }
+      if (vadSilenceTimerRef.current) {
+        window.clearTimeout(vadSilenceTimerRef.current);
+        vadSilenceTimerRef.current = null;
+      }
+      if (watchdogTimerRef.current) {
+        window.clearTimeout(watchdogTimerRef.current);
+        watchdogTimerRef.current = null;
+      }
+      if (!autoSendIfContinuous) {
+        manualStopRef.current = true;
+        setContinuousMode(false);
+      }
 
-    const finalized = (latestTranscriptRef.current || finalBufferRef.current).trim();
-    finalBufferRef.current = "";
-    latestTranscriptRef.current = "";
-    if (finalized) {
-      options?.onTranscriptFinalized?.(finalized);
-    }
-    setTimeout(() => setHudState("Ready"), 350);
-    return finalized;
-  }, [options, stopWaveformLoop]);
+      const commitFinalized = (): string => {
+        try {
+          recognitionRef.current?.stop();
+        } catch {}
+        recognitionRef.current = null;
+        if (interimTimerRef.current) {
+          window.clearTimeout(interimTimerRef.current);
+          interimTimerRef.current = null;
+        }
+        setIsListening(false);
+        stopWaveformLoop();
+
+        const finalized = dedupeRepeatedTranscript(
+          normalizeTanglishTranscript(latestTranscriptRef.current || finalBufferRef.current)
+        );
+        finalBufferRef.current = "";
+        latestTranscriptRef.current = "";
+        finalizedIndexSetRef.current.clear();
+        lastFinalIndexRef.current = -1;
+        if (finalized) {
+          if (autoSendIfContinuous && continuousModeRef.current && options?.onAutoSend && finalized.length >= 2) {
+            options.onAutoSend(finalized);
+          } else {
+            options?.onTranscriptFinalized?.(finalized);
+          }
+        }
+        setTimeout(() => setHudState("Ready"), 350);
+        return finalized;
+      };
+
+      if (!immediate && recognitionRef.current) {
+        stopFlushTimerRef.current = window.setTimeout(() => {
+          stopFlushTimerRef.current = null;
+          commitFinalized();
+        }, 250);
+        return "";
+      }
+
+      return commitFinalized();
+    },
+    [options, stopWaveformLoop]
+  );
 
   const startLiveMicWaveform = useCallback(async () => {
     try {
@@ -286,20 +378,60 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
 
     interruptAndBargeIn();
     liveClientRef.current?.connectGeminiLiveWebSocket();
+    if (watchdogTimerRef.current) {
+      window.clearTimeout(watchdogTimerRef.current);
+      watchdogTimerRef.current = null;
+    }
+    manualStopRef.current = false;
+    setContinuousMode(true);
     finalBufferRef.current = "";
     latestTranscriptRef.current = "";
+    finalizedIndexSetRef.current.clear();
+    lastFinalIndexRef.current = -1;
+    micReadyFiredRef.current = false;
     setLiveTranscript("");
+    options?.onListeningStart?.();
+
+    const playMicReadyChime = () => {
+      try {
+        const Ctx = window.AudioContext || (window as any).webkitAudioContext;
+        if (!Ctx) return;
+        const ctx = audioCtxRef.current || new Ctx();
+        audioCtxRef.current = ctx;
+        if (ctx.state === "suspended") {
+          ctx.resume().catch(() => {});
+        }
+        const osc = ctx.createOscillator();
+        const gain = ctx.createGain();
+        osc.type = "sine";
+        osc.frequency.setValueAtTime(880, ctx.currentTime);
+        gain.gain.setValueAtTime(0.001, ctx.currentTime);
+        gain.gain.exponentialRampToValueAtTime(0.06, ctx.currentTime + 0.01);
+        gain.gain.exponentialRampToValueAtTime(0.001, ctx.currentTime + 0.065);
+        osc.connect(gain);
+        gain.connect(ctx.destination);
+        osc.start(ctx.currentTime);
+        osc.stop(ctx.currentTime + 0.07);
+      } catch {}
+    };
 
     const rec = new SpeechRec();
-    rec.lang = "ta-IN";
+    const sttMode = localStorage.getItem("angel_voice_stt_mode") || "tanglish";
+    rec.lang = sttMode === "en-IN" ? "en-IN" : "ta-IN";
     rec.interimResults = true;
     rec.continuous = true;
 
-    rec.onstart = () => {
+    const markMicStreamReady = () => {
+      if (micReadyFiredRef.current) return;
+      micReadyFiredRef.current = true;
       setIsListening(true);
       setHudState("Listening (Tamil)");
       startLiveMicWaveform();
+      playMicReadyChime();
     };
+
+    rec.onaudiostart = markMicStreamReady;
+    rec.onstart = markMicStreamReady;
 
     rec.onresult = (event: any) => {
       // Instant barge-in if audio was playing when user speaks
@@ -307,11 +439,17 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
         interruptAndBargeIn();
       }
 
-      let interim = "";
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const chunk = String(event.results[i][0]?.transcript || "").trim();
+      let interimTranscript = "";
+      for (let i = Math.max(0, event.resultIndex || 0); i < event.results.length; i++) {
+        const chunk = normalizeTanglishTranscript(String(event.results[i][0]?.transcript || ""));
         if (!chunk) continue;
         if (event.results[i].isFinal) {
+          // Track finalized segments strictly by resultIndex so each segment is appended only once
+          if (i <= lastFinalIndexRef.current || finalizedIndexSetRef.current.has(i)) {
+            continue;
+          }
+          finalizedIndexSetRef.current.add(i);
+          lastFinalIndexRef.current = i;
           const cur = finalBufferRef.current.trim();
           if (!cur) {
             finalBufferRef.current = chunk;
@@ -319,33 +457,88 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
             finalBufferRef.current = `${cur} ${chunk}`.trim();
           }
         } else {
-          interim = `${interim} ${chunk}`.trim();
+          interimTranscript = `${interimTranscript} ${chunk}`.trim();
         }
       }
 
-      // Debounce/coalesce rapid interim updates (~45ms) so Tamil Unicode never flickers or drops
-      const combined = `${finalBufferRef.current} ${interim}`.trim();
+      const finalTranscript = dedupeRepeatedTranscript(finalBufferRef.current);
+      finalBufferRef.current = finalTranscript;
+      const combined = dedupeRepeatedTranscript(
+        `${finalTranscript} ${interimTranscript}`.trim()
+      );
       latestTranscriptRef.current = combined;
+      if (
+        /\b(hey\s*angel,?\s*keep\s*talking|angel\s*keep\s*talking|keep\s*talking|continue\s*listening)\b|என்னோட\s*தொடர்ந்து\s*பேசிட்டு\s*இரு|தொடர்ந்து\s*பேசிட்டு\s*இரு|தொடர்ந்து\s*பேசு|தொடர்ந்து\s*கேளு|நான்\s*பேசுறத\s*கேளு|ஏஞ்சல்\s*தொடர்ந்து\s*பேசு/i.test(
+          combined
+        )
+      ) {
+        setContinuousMode(true);
+      } else if (/\b(stop\s*talking|angel\s*stop)\b|போதும்\s*ஏஞ்சல்|போதும்|நிறுத்து/i.test(combined)) {
+        setContinuousMode(false);
+        stopDiscussionAndFinalize(true, false);
+        return;
+      }
+
       if (interimTimerRef.current) window.clearTimeout(interimTimerRef.current);
       interimTimerRef.current = window.setTimeout(() => {
         setLiveTranscript(combined);
       }, 45);
+
+      // 3.8s VAD silence debounce before auto-finalizing so multi-sentence paragraphs aren't cut off mid-thought
+      if (vadSilenceTimerRef.current) window.clearTimeout(vadSilenceTimerRef.current);
+      const vadSilenceMs = Math.max(
+        3800,
+        Number(localStorage.getItem("angel_vad_silence_ms") || "3800")
+      );
+      if (combined.length >= 2) {
+        vadSilenceTimerRef.current = window.setTimeout(() => {
+          if (recognitionRef.current === rec) {
+            stopDiscussionAndFinalize(true, true);
+          }
+        }, Math.min(6000, vadSilenceMs));
+      }
     };
 
-    rec.onerror = () => {
-      // Keep session resilient unless fatal
+    rec.onerror = (event: any) => {
+      // If ta-IN isn't supported on a given system, fall back cleanly to en-IN without dropping session
+      if (event?.error === "language-not-supported" && rec.lang === "ta-IN") {
+        rec.lang = "en-IN";
+      }
     };
 
     rec.onend = () => {
-      // Keep discussion alive until Stop Discussion unless already stopped
-      if (recognitionRef.current === rec) {
-        try {
-          rec.start();
-        } catch {
-          setIsListening(false);
-          stopWaveformLoop();
-          setHudState("Ready");
-        }
+      if (watchdogTimerRef.current) {
+        window.clearTimeout(watchdogTimerRef.current);
+        watchdogTimerRef.current = null;
+      }
+      // Hands-free Continuous Watchdog: auto-restart after 250ms on no-speech/silence/network hiccup
+      if (
+        recognitionRef.current === rec &&
+        continuousModeRef.current &&
+        !manualStopRef.current &&
+        !angelVoice.isCurrentlySpeaking()
+      ) {
+        watchdogTimerRef.current = window.setTimeout(() => {
+          watchdogTimerRef.current = null;
+          if (
+            recognitionRef.current === rec &&
+            continuousModeRef.current &&
+            !manualStopRef.current &&
+            !angelVoice.isCurrentlySpeaking()
+          ) {
+            try {
+              rec.start();
+            } catch {
+              setIsListening(false);
+              stopWaveformLoop();
+              setHudState("Ready");
+            }
+          }
+        }, 250);
+      } else if (recognitionRef.current === rec) {
+        setIsListening(false);
+        stopWaveformLoop();
+        setHudState("Ready");
       }
     };
 
@@ -402,6 +595,16 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
     samplePlaying,
     liveStatus,
     googleLiveEnabled,
+    continuousMode,
+    setContinuousMode,
+    rearmAfterTts: () => {
+      if (isMuted || !continuousModeRef.current || isListening || recognitionRef.current) return;
+      window.setTimeout(() => {
+        if (continuousModeRef.current && !recognitionRef.current) {
+          toggleTamilListening();
+        }
+      }, 400);
+    },
     setGoogleLiveEnabled: (enabled: boolean) => {
       setGoogleLiveEnabledState(enabled);
       setGoogleLiveModeEnabled(enabled);
