@@ -3,7 +3,6 @@ import { Activity, RefreshCw, Route, Save, ShieldCheck } from "lucide-react";
 import { angelAgentClient, AuditLogEntry } from "../services/angelAgentClient";
 import {
   AngelModelRoutingConfig,
-  BrainRouteMode,
   BrainRouteRole,
   EndpointHealthResult,
   getAvailableModelsForMode,
@@ -14,10 +13,10 @@ import {
 import { CloudBrainService } from "../services/cloudBrain";
 
 const ROLE_LABELS: Array<{ key: BrainRouteRole; title: string }> = [
-  { key: "main_angel_online", title: "Main Angel AI (Chat & Voice)" },
-  { key: "team_offline", title: "Other Team (PM / UI / Tech / Dev)" },
-  { key: "research_offline", title: "Research Team" },
-  { key: "checker_security_offline", title: "Checker & Security Team" },
+  { key: "main_angel_online", title: "Main Angel (Chat / Voice / Vision)" },
+  { key: "team_offline", title: "Coding Agent" },
+  { key: "research_offline", title: "Research Agent" },
+  { key: "checker_security_offline", title: "Creative Studio Agent" },
 ];
 
 export function ModelRoutingAuditPanel({
@@ -52,18 +51,6 @@ export function ModelRoutingAuditPanel({
       refreshAuditLog();
     }
   }, [showAuditLog]);
-
-  const updateRouteMode = (role: BrainRouteRole, mode: BrainRouteMode) => {
-    setRouting((prev) => ({
-      ...prev,
-      [role]: {
-        ...prev[role],
-        mode,
-        providerType: mode === "online" ? "gemini" : "ollama",
-        modelName: "Auto",
-      },
-    }));
-  };
 
   const updateRouteModel = (role: BrainRouteRole, modelName: string) => {
     setRouting((prev) => ({
@@ -116,7 +103,7 @@ export function ModelRoutingAuditPanel({
             {ROLE_LABELS.map((item) => {
               const cfg = routing[item.key];
               const health = healthMap[item.key];
-              const models = getAvailableModelsForMode(cfg.mode);
+              const models = getAvailableModelsForMode("online");
               return (
                 <div
                   key={item.key}
@@ -124,40 +111,20 @@ export function ModelRoutingAuditPanel({
                 >
                   <div className="flex items-center justify-between gap-2">
                     <span className="font-bold text-white">{item.title}</span>
-                    <span
-                      className={`px-2 py-0.5 rounded-full text-[9.5px] font-mono ${
-                        cfg.mode === "online"
-                          ? "bg-cyan-500/20 text-cyan-200"
-                          : "bg-emerald-500/20 text-emerald-200"
-                      }`}
-                    >
-                      {cfg.mode === "online" ? "Online" : "Offline"}
+                    <span className="px-2 py-0.5 rounded-full text-[9.5px] font-mono bg-cyan-500/20 text-cyan-200">
+                      Cloud BYOK
                     </span>
                   </div>
 
-                  <div className="grid grid-cols-2 gap-1.5">
-                    {item.key === "main_angel_online" ? (
-                      <div className="px-2 py-1.5 rounded-lg bg-cyan-500/10 border border-cyan-400/30 text-cyan-200 text-[11px] font-semibold flex items-center">
-                        Online Brain Only
-                      </div>
-                    ) : (
-                      <select
-                        value={cfg.mode}
-                        onChange={(e) => updateRouteMode(item.key, e.target.value as BrainRouteMode)}
-                        className="px-2 py-1.5 rounded-lg bg-slate-950 border border-white/15 text-slate-200 text-[11px]"
-                      >
-                        <option value="online">Online</option>
-                        <option value="offline">Offline</option>
-                      </select>
-                    )}
+                  <div>
                     <select
                       value={models.includes(cfg.modelName) ? cfg.modelName : "Auto"}
                       onChange={(e) => updateRouteModel(item.key, e.target.value)}
-                      className="px-2 py-1.5 rounded-lg bg-slate-950 border border-white/15 text-slate-200 text-[11px]"
+                      className="w-full px-2 py-1.5 rounded-lg bg-slate-950 border border-white/15 text-slate-200 text-[11px]"
                     >
                       {models.map((m) => (
                         <option key={m} value={m}>
-                          {m === "Auto" ? "Auto (Smart Recommended)" : m}
+                          {m === "Auto" ? "Auto (Gemini 3.0+ Failover)" : m}
                         </option>
                       ))}
                     </select>
@@ -165,9 +132,7 @@ export function ModelRoutingAuditPanel({
 
                   <div className="flex items-center justify-between gap-2">
                     <span className="text-[10px] text-slate-400">
-                      {cfg.mode === "online"
-                        ? "Cycles across configured Online keys/models"
-                        : "Routes to available local engine (Ollama / FreeLLMAPI)"}
+                      100% Cloud BYOK with automatic Gemini 3.0+ failover
                     </span>
                     <button
                       type="button"

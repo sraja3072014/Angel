@@ -91,7 +91,7 @@ export const DEFAULT_AI_PROVIDERS: AIProviderConfig[] = [
     apiKey: "",
     endpoint: "Internal Multi-Tier Router",
     defaultModel: "auto-smart",
-    availableModels: ["auto-smart", "auto-fast", "auto-offline"],
+    availableModels: ["auto-smart", "auto-fast"],
     enabled: true,
     status: "ready",
     description: "Automatic routing & failover across all configured brains.",
@@ -220,6 +220,20 @@ export const DEFAULT_AI_PROVIDERS: AIProviderConfig[] = [
     capabilities: ["⚡ LOCAL GATEWAY", "🆓 ZERO COST", "</> CODE GEN", "≋ STREAMING"],
   },
   {
+    id: "xai",
+    name: "xAI Grok",
+    category: "cloud",
+    apiKey: "",
+    endpoint: "https://api.x.ai/v1/chat/completions",
+    defaultModel: "grok-3",
+    availableModels: ["grok-3", "grok-3-mini"],
+    enabled: true,
+    status: "missing_key",
+    description: "xAI Grok 3 & Grok 3 Mini — real-time reasoning and fast chat.",
+    consoleUrl: "https://console.x.ai/",
+    capabilities: ["🔧 TOOL CALLING", "≋ STREAMING", "⚡ FAST"],
+  },
+  {
     id: "openrouter",
     name: "OpenRouter",
     category: "cloud",
@@ -235,37 +249,41 @@ export const DEFAULT_AI_PROVIDERS: AIProviderConfig[] = [
     ],
     enabled: true,
     status: "missing_key",
-    description: "OpenRouter Cloud Free Models — 100+ Free & Premium AI models.",
+    description: "OpenRouter Cloud Models — 100+ Free & Premium AI models.",
     consoleUrl: "https://openrouter.ai/keys",
     capabilities: ["🔧 TOOL CALLING", "≋ STREAMING", "🆓 FREE MODELS", "</> CODE GEN"],
   },
-  {
-    id: "ollama",
-    name: "Ollama",
-    category: "local",
-    apiKey: "",
-    endpoint: "http://localhost:11434",
-    defaultModel: "qwen3.5:4b",
-    availableModels: ["qwen3.5:4b", "llama3.2:latest", "qwen2.5-coder:latest", "deepseek-r1:latest"],
-    enabled: true,
-    status: "local_ready",
-    description: "Local offline models on localhost:11434 — auto-detected, no key.",
-    capabilities: ["⚡ LOCAL ENDPOINT", "🔒 100% PRIVATE", "≋ STREAMING", "</> CODE GEN"],
-  },
-  {
-    id: "local_lmstudio",
-    name: "Local LLM",
-    category: "local",
-    apiKey: "",
-    endpoint: "http://localhost:1234/v1",
-    defaultModel: "local-model",
-    availableModels: ["local-model", "llama-3.2-3b-instruct"],
-    enabled: false,
-    status: "offline",
-    description: "LM Studio, llama.cpp, vLLM custom endpoint — fully offline.",
-    capabilities: ["⚡ LOCAL ENDPOINT", "🔒 100% PRIVATE", "≋ STREAMING", "</> CODE GEN"],
-  },
 ];
+
+export interface CustomCloudProvider {
+  id: string;
+  name: string;
+  baseUrl: string;
+  apiKey: string;
+  modelName: string;
+  enabled?: boolean;
+}
+
+const CUSTOM_PROVIDERS_STORAGE_KEY = "angel_custom_providers";
+
+export function loadCustomCloudProviders(): CustomCloudProvider[] {
+  try {
+    const raw = localStorage.getItem(CUSTOM_PROVIDERS_STORAGE_KEY);
+    if (!raw) return [];
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+export function saveCustomCloudProviders(list: CustomCloudProvider[]): void {
+  try {
+    localStorage.setItem(CUSTOM_PROVIDERS_STORAGE_KEY, JSON.stringify(list));
+    window.dispatchEvent(new CustomEvent("angel-models-updated"));
+    window.dispatchEvent(new CustomEvent("angel-ai-providers-updated"));
+  } catch {}
+}
 
 export async function fetchGeminiLiveModels(apiKey: string): Promise<{ models: string[]; autoSelected: string }> {
   const trimmed = apiKey ? apiKey.trim() : "";
@@ -575,22 +593,6 @@ export function loadAIProviders(): AIProviderConfig[] {
           continue;
         }
 
-        if (def.id === "local_lmstudio") {
-          const isExplicit = localStorage.getItem("angel_lmstudio_enabled") === "true";
-          merged.push({
-            ...def,
-            ...existing,
-            enabled: isExplicit && existing.status === "verified",
-            status: isExplicit && existing.status === "verified" ? "verified" : "offline",
-            defaultModel: defModel,
-            capabilities: def.capabilities,
-            consoleUrl: def.consoleUrl,
-            description: def.description,
-            availableModels: availModels,
-          });
-          continue;
-        }
-
         merged.push({
           ...def,
           ...existing,
@@ -625,6 +627,28 @@ export function loadAIProviders(): AIProviderConfig[] {
 
     if (modelSettingsMigrated) {
       saveAIProviders(merged);
+    }
+
+    // Append user-defined Custom Cloud AI Providers ("angel_custom_providers")
+    for (const cp of loadCustomCloudProviders()) {
+      if (!cp.name || !cp.baseUrl) continue;
+      const cleanBase = cp.baseUrl.trim().replace(/\/+$/, "");
+      const endpoint = cleanBase.endsWith("/chat/completions")
+        ? cleanBase
+        : `${cleanBase}/chat/completions`;
+      merged.push({
+        id: cp.id,
+        name: cp.name,
+        category: "cloud",
+        apiKey: cp.apiKey || "",
+        endpoint,
+        defaultModel: cp.modelName || "gpt-4o-mini",
+        availableModels: cp.modelName ? [cp.modelName] : ["gpt-4o-mini"],
+        enabled: cp.enabled !== false,
+        status: cp.apiKey?.trim() ? "ready" : "missing_key",
+        description: `Custom Cloud Provider (${cleanBase})`,
+        capabilities: ["🌐 CUSTOM CLOUD", "≋ STREAMING"],
+      });
     }
 
     return merged;
@@ -722,37 +746,25 @@ export async function testProviderConnection(provider: AIProviderConfig): Promis
       const all = loadAIProviders();
       const priorityOrder = [
         "gemini",
+        "xai",
         "groq",
-        "freellmapi",
         "openrouter",
         "deepseek",
         "openai",
         "anthropic",
         "github",
-        "ollama",
-        "local_lmstudio",
       ];
       const configured = priorityOrder
         .map((pid) => all.find((p) => p.id === pid))
         .filter((p): p is AIProviderConfig => {
           if (!p || !p.enabled) return false;
-          if (p.id === "ollama") return Boolean(p.endpoint && p.endpoint.trim());
-          if (p.id === "local_lmstudio") {
-            return Boolean(
-              p.enabled &&
-              p.endpoint &&
-              p.endpoint.trim() &&
-              localStorage.getItem("angel_lmstudio_enabled") === "true" &&
-              (p.status === "verified" || p.status === "local_ready")
-            );
-          }
           return extractKeysList(p.apiKey).length > 0;
         });
 
       if (configured.length === 0) {
         return {
           ok: false,
-          message: "No AI providers configured yet. Configure at least one provider (Gemini, FreeLLMAPI, Ollama, etc.) below.",
+          message: "No Cloud AI providers configured yet. Add a Gemini, DeepSeek, Grok, OpenAI, or Custom provider API key below.",
         };
       }
 
@@ -1181,6 +1193,63 @@ export function loadAngelConfig(): AngelConfig {
 
 export function saveAngelConfig(cfg: AngelConfig) {
   localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify(cfg));
+  if (cfg.geminiKey?.trim()) {
+    const firstKey = extractKeysList(cfg.geminiKey)[0] || cfg.geminiKey.trim();
+    if (firstKey) localStorage.setItem("angel_gemini_key", firstKey);
+  }
+}
+
+/**
+ * Hydrate angel_gemini_key, angel_active_provider, and angel_primary_model on initial app mount
+ * so voice, vision, and Gemini image editing work immediately without opening AI Brain settings.
+ */
+export function hydrateBrainConfigOnStartup(): void {
+  try {
+    const providers = loadAIProviders();
+    const legacy = loadAngelConfig();
+    const geminiProvider = providers.find((p) => p.id === "gemini");
+    const storedKey = (localStorage.getItem("angel_gemini_key") || "").trim();
+    const providerKey = (geminiProvider?.apiKey || "").trim();
+    const legacyKey = (legacy.geminiKey || "").trim();
+
+    const resolvedKey =
+      [storedKey, providerKey, legacyKey]
+        .flatMap((k) => extractKeysList(k))
+        .find((k) => k.startsWith("AIza") && k.length >= 20) ||
+      storedKey ||
+      providerKey ||
+      legacyKey;
+
+    if (resolvedKey) {
+      localStorage.setItem("angel_gemini_key", resolvedKey);
+      if (geminiProvider && (!geminiProvider.apiKey || !geminiProvider.enabled)) {
+        const updated = providers.map((p) =>
+          p.id === "gemini" ? { ...p, apiKey: geminiProvider.apiKey || resolvedKey, enabled: true } : p
+        );
+        saveAIProviders(updated);
+      }
+      if (!legacy.geminiKey) {
+        localStorage.setItem(CONFIG_STORAGE_KEY, JSON.stringify({ ...legacy, geminiKey: resolvedKey }));
+      }
+    }
+
+    if (!localStorage.getItem("angel_active_provider")) {
+      const enabledCloud = providers.find((p) => p.enabled && p.apiKey?.trim());
+      if (enabledCloud) {
+        localStorage.setItem("angel_active_provider", enabledCloud.id);
+      } else if (resolvedKey) {
+        localStorage.setItem("angel_active_provider", "gemini");
+      }
+    }
+
+    if (!localStorage.getItem("angel_primary_model")) {
+      const activeId = localStorage.getItem("angel_active_provider") || "gemini";
+      const activeProv = providers.find((p) => p.id === activeId);
+      if (activeProv?.defaultModel) {
+        localStorage.setItem("angel_primary_model", activeProv.defaultModel);
+      }
+    }
+  } catch {}
 }
 
 export interface CloudStorageConfig {
@@ -2229,7 +2298,9 @@ Never use destructive commands (rm, del, format).`;
       localStorage.getItem("angel_custom_system_prompt") ||
       DEFAULT_SYSTEM_INSTRUCTION;
     const localTimestamp = new Date().toString();
-    const withClock = `${baseSystemInstruction}\n\nCURRENT LOCAL SYSTEM DATE & TIME: ${localTimestamp}`;
+    const honestyDirective =
+      "STRICT HONESTY & ZERO-HALLUCINATION RULE: Never fabricate actions, fake file saves, fake folder paths, or imaginary results. You may ONLY state that a task is completed when an actual tool/function executed and returned real output. If you cannot perform a requested action directly or if a required API key, webhook, or tool is missing, honestly state in clear Tamil/English: (1) what you can and cannot do right now, and (2) the exact tool, API key, or setup step needed to enable it.";
+    const withClock = `${baseSystemInstruction}\n\n${honestyDirective}\n\nCURRENT LOCAL SYSTEM DATE & TIME: ${localTimestamp}`;
     const systemInstruction = hasTamilScript || classification === "Tamil/Tanglish"
       ? `${withClock}\n\nAlways reply in natural, clear, direct Tamil or Tanglish. Never output broken/garbled Tamil sentences. Answer the user's question directly in 2–4 concise sentences.\n\nSTRICT TAMIL / TANGLISH RESPONSE LOCK: The user wrote or spoke in Tamil, Tanglish, or Manglish (mixed with English technical words like Project Angel, meeting, error, file, update, status, screen, voice, mic). Seamlessly understand all mixed words and reply naturally in clear Tamil using English technical terms where appropriate. Do NOT add unsolicited full-sentence English translations.`
       : `${withClock}\n\nAnswer the user's question directly in 2–4 concise sentences.`;
@@ -2329,7 +2400,6 @@ Never use destructive commands (rm, del, format).`;
     };
 
     const executionList: AIProviderConfig[] = [];
-    const allowOfflineToOnlineFallback = localStorage.getItem("angel_offline_online_failover") === "true";
     const isExplicitOffline = targetProvider.category === "local";
 
     if (screenImageBase64) {
@@ -2340,22 +2410,9 @@ Never use destructive commands (rm, del, format).`;
           defaultModel: DEFAULT_GEMINI_MODEL,
         });
       } else {
-        const ollama = providers.find((p) => p.id === "ollama" && isConfigured(p));
-        if (!ollama) {
-          throw new Error("Screen Vision needs a Gemini API key or an installed Ollama vision model (llava or qwen2.5-vl).");
-        }
-        try {
-          const tags = await proxyLocalRequest(`${ollama.endpoint.replace(/\/$/, "")}/api/tags`);
-          const models = (tags?.models || []).map((model: { name?: string; model?: string }) => model.name || model.model || "");
-          const visionModel = models.find((model: string) => /(?:llava|qwen2\.5-vl)/i.test(model));
-          if (!visionModel) {
-            throw new Error("No Ollama vision model is installed. Install llava or qwen2.5-vl, or configure a Gemini API key.");
-          }
-          executionList.push({ ...ollama, defaultModel: visionModel });
-        } catch (error) {
-          if (error instanceof Error && error.message.startsWith("No Ollama vision model")) throw error;
-          throw new Error(`Could not find an installed Ollama vision model: ${error instanceof Error ? error.message : String(error)}`);
-        }
+        throw new Error(
+          "Screen Vision requires a Google Gemini API key (AIza...). Configure your Gemini key in Menu -> AI Brain."
+        );
       }
     }
     if (screenImageBase64) {
@@ -2370,32 +2427,11 @@ Never use destructive commands (rm, del, format).`;
     } else if (executionList.length === 0) {
       if (targetProvider.category === "cloud" && !isConfigured(targetProvider)) {
         throw new Error(
-          `${targetProvider.name} (Online Brain) requires an API key. Add your key in Menu -> AI Brain or switch to Auto / Offline Engine.`
+          `${targetProvider.name} (Cloud Brain) requires an API key. Add your key in Menu -> AI Brain.`
         );
       }
       executionList.push(targetProvider);
-      if (isExplicitOffline) {
-        // Stay strictly within Offline / Local engines unless user explicitly enabled online failover
-        const localFallbacks = ["ollama", "freellmapi", "local_lmstudio"];
-        for (const pid of localFallbacks) {
-          if (pid !== targetProvider.id) {
-            const found = providers.find((p) => p.id === pid);
-            if (found && isConfigured(found)) {
-              executionList.push(found);
-            }
-          }
-        }
-        if (allowOfflineToOnlineFallback) {
-          for (const pid of priorityOrder) {
-            if (!localFallbacks.includes(pid)) {
-              const found = providers.find((p) => p.id === pid);
-              if (found && isConfigured(found)) {
-                executionList.push(found);
-              }
-            }
-          }
-        }
-      } else if (autoFailover) {
+      if (autoFailover) {
         for (const pid of priorityOrder) {
           if (pid !== targetProvider.id) {
             const found = providers.find((p) => p.id === pid);

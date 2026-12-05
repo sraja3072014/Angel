@@ -2145,6 +2145,60 @@ fn agent_write_file(
     }
 }
 
+fn decode_base64_bytes(input: &str) -> Result<Vec<u8>, String> {
+    let clean = input.trim().rsplit(',').next().unwrap_or(input).trim();
+    let mut table = [-1i8; 256];
+    for (i, &b) in b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/".iter().enumerate() {
+        table[b as usize] = i as i8;
+    }
+    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
+    let mut buf: u32 = 0;
+    let mut bits: u8 = 0;
+    for &b in clean.as_bytes() {
+        if b == b'=' || b.is_ascii_whitespace() {
+            continue;
+        }
+        let val = table[b as usize];
+        if val < 0 {
+            return Err("Invalid base64 character in image payload".to_string());
+        }
+        buf = (buf << 6) | (val as u32);
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
+        }
+    }
+    Ok(out)
+}
+
+#[tauri::command]
+fn save_studio_image_png(base64_png: String, filename: Option<String>) -> Result<String, String> {
+    let bytes = decode_base64_bytes(&base64_png)?;
+    if bytes.is_empty() {
+        return Err("Empty PNG image payload".to_string());
+    }
+    let home = std::env::var("USERPROFILE")
+        .or_else(|_| std::env::var("HOME"))
+        .map_err(|_| "Could not resolve user home directory".to_string())?;
+    let studio_dir = std::path::PathBuf::from(home)
+        .join("Pictures")
+        .join("ProjectAngel_Studio");
+    std::fs::create_dir_all(&studio_dir)
+        .map_err(|e| format!("Failed to create ProjectAngel_Studio directory: {e}"))?;
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let safe_name = filename
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or_else(|| format!("angel_edit_{ts}.png"));
+    let out_path = studio_dir.join(safe_name);
+    std::fs::write(&out_path, &bytes)
+        .map_err(|e| format!("Failed to write studio PNG: {e}"))?;
+    Ok(out_path.to_string_lossy().to_string())
+}
+
 #[tauri::command]
 async fn pick_folder_dialog() -> Result<Option<String>, String> {
     #[cfg(target_os = "windows")]
@@ -2531,6 +2585,7 @@ pub fn run() {
             angel_coding_tools::run_shell_command,
             open_youtube_routine_url,
             stop_youtube_routine_audio,
+            save_studio_image_png,
             pick_folder_dialog,
             run_github_backup
         ])

@@ -120,18 +120,11 @@ export function activateCustomProviderCard(cardId: string): AngelCustomProviderC
   return updated;
 }
 
-function getDefaultOllamaBaseUrl(): string {
-  const providers = loadAIProviders();
-  const ollama = providers.find((p) => p.id === "ollama");
-  return ollama?.endpoint || "http://127.0.0.1:11434";
-}
-
-export function getAvailableModelsForMode(mode: BrainRouteMode): string[] {
+export function getAvailableModelsForMode(_mode: BrainRouteMode = "online"): string[] {
   const providers = loadAIProviders();
   const models = new Set<string>(["Auto"]);
   for (const p of providers) {
-    const isLocal = p.category === "local";
-    if ((mode === "offline" && isLocal) || (mode === "online" && p.category === "cloud")) {
+    if (p.category === "cloud" || p.category === "router") {
       for (const m of p.availableModels || []) {
         if (m && (!isGeminiModelName(m) || isGemini3OrNewerModel(m))) models.add(m);
       }
@@ -144,7 +137,6 @@ export function getAvailableModelsForMode(mode: BrainRouteMode): string[] {
 }
 
 export function getDefaultModelRoutingConfig(): AngelModelRoutingConfig {
-  const offlineBase = getDefaultOllamaBaseUrl();
   return {
     main_angel_online: {
       mode: "online",
@@ -154,23 +146,23 @@ export function getDefaultModelRoutingConfig(): AngelModelRoutingConfig {
       modelName: "Auto",
     },
     team_offline: {
-      mode: "offline",
-      providerType: "ollama",
-      baseUrl: offlineBase,
+      mode: "online",
+      providerType: "gemini",
+      baseUrl: "https://generativelanguage.googleapis.com",
       apiKey: "",
       modelName: "Auto",
     },
     research_offline: {
-      mode: "offline",
-      providerType: "ollama",
-      baseUrl: offlineBase,
+      mode: "online",
+      providerType: "gemini",
+      baseUrl: "https://generativelanguage.googleapis.com",
       apiKey: "",
       modelName: "Auto",
     },
     checker_security_offline: {
-      mode: "offline",
-      providerType: "ollama",
-      baseUrl: offlineBase,
+      mode: "online",
+      providerType: "gemini",
+      baseUrl: "https://generativelanguage.googleapis.com",
       apiKey: "",
       modelName: "Auto",
     },
@@ -206,7 +198,6 @@ export function syncMainAngelSelectionToRouting(providerId: string, modelId: str
   const cfg = loadModelRoutingConfig();
   const providers = loadAIProviders();
   const prov = providers.find((p) => p.id === providerId);
-  const isOffline = prov?.category === "local" || providerId === "ollama" || providerId === "local_lmstudio";
   const normalizedModel =
     !modelId || modelId === "auto" || modelId === "auto-smart" || modelId === "Auto"
       ? "Auto"
@@ -214,13 +205,12 @@ export function syncMainAngelSelectionToRouting(providerId: string, modelId: str
 
   cfg.main_angel_online = {
     ...cfg.main_angel_online,
-    mode: isOffline ? "offline" : "online",
-    providerType: isOffline ? "ollama" : prov?.id === "gemini" || prov?.id === "antigravity" || providerId === "auto" ? "gemini" : "openai_compatible",
-    baseUrl: isOffline
-      ? prov?.endpoint || getDefaultOllamaBaseUrl()
-      : prov?.endpoint && prov.endpoint.startsWith("http")
-      ? prov.endpoint
-      : "https://generativelanguage.googleapis.com",
+    mode: "online",
+    providerType: prov?.id === "gemini" || prov?.id === "antigravity" || providerId === "auto" ? "gemini" : "openai_compatible",
+    baseUrl:
+      prov?.endpoint && prov.endpoint.startsWith("http")
+        ? prov.endpoint
+        : "https://generativelanguage.googleapis.com",
     modelName: normalizedModel,
   };
   saveModelRoutingConfig(cfg);

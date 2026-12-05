@@ -28,16 +28,17 @@ function formatNaturalTamilTime(now: Date): string {
   const mins = String(now.getMinutes()).padStart(2, "0");
   const h12 = hours24 % 12 || 12;
   const period =
-    hours24 < 4
-      ? "நள்ளிரவு"
-      : hours24 < 12
+    hours24 >= 4 && hours24 < 12
       ? "காலை"
-      : hours24 < 16
+      : hours24 >= 12 && hours24 < 16
       ? "மதியம்"
-      : hours24 < 19
+      : hours24 >= 16 && hours24 < 19
       ? "மாலை"
       : "இரவு";
-  return `${period} ${h12}:${mins}`;
+  return `${period} ${h12}:${mins}`
+    .replace(/பிற்பகல்/g, "மதியம்")
+    .replace(/நள்ளிரவு/g, "இரவு")
+    .replace(/(இரவு|மாலை|மதியம்|காலை)\s+(காலை|மதியம்|மாலை|இரவு|நள்ளிரவு|அதிகாலை|பிற்பகல்)/g, "$1");
 }
 
 export function tryHandleLocalTimeOrDate(prompt: string): { handled: boolean; reply: string } {

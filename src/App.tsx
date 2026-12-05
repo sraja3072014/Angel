@@ -43,6 +43,7 @@ import {
   CloudBrainService,
   fetchGeminiLiveModels,
   getVerifiedDashboardModels,
+  hydrateBrainConfigOnStartup,
   incrementUsageTelemetry,
   loadAIProviders,
   saveAIProviders,
@@ -90,6 +91,11 @@ import { ActionResultCard } from "./components/ActionResultCard";
 import { AgentStepLog, runAutonomousAgent, shouldUseAutonomousAgent, UiActionArgs } from "./services/autonomousAgent";
 import { useAngelVoice } from "./hooks/useAngelVoice";
 import { generatePosterOrImage } from "./services/imageGen";
+import {
+  AnyCraftToolId,
+  detectImageMonochrome,
+  runAnyCraftTool,
+} from "./services/anycraftStudio";
 import type { VisionFixResult } from "./components/VisionFixHUD";
 const VisionFixHUD = lazy(() =>
   import("./components/VisionFixHUD").then((m) => ({ default: m.VisionFixHUD }))
@@ -137,12 +143,124 @@ interface ChatMessage {
   role: "user" | "assistant";
   text: string;
   timestamp: string;
+  imageUrl?: string;
   actionExecuted?: string;
   actionPayload?: ActionPayload;
   agentStep?: string;
   agentLogs?: AgentStepLog[];
   generatedImageUrl?: string;
   generatedImagePrompt?: string;
+  suggestedTools?: { id: AnyCraftToolId; label: string }[];
+}
+
+async function enhanceImageCanvas(
+  dataUrl: string,
+  mode: "colorize" | "4k",
+  intensityLevel = 1,
+  brightnessDelta = 0
+): Promise<string> {
+  const level = Math.max(1, Math.min(3, intensityLevel));
+  return new Promise((resolve, reject) => {
+    const img = new window.Image();
+    img.onload = () => {
+      try {
+        const scale = mode === "4k" ? 2 : 1.5;
+        const maxDim = 2560;
+        const rawW = Math.round(img.naturalWidth * scale);
+        const rawH = Math.round(img.naturalHeight * scale);
+        const clampRatio = Math.min(1, maxDim / Math.max(rawW, rawH, 1));
+        const targetW = Math.max(1, Math.round(rawW * clampRatio));
+        const targetH = Math.max(1, Math.round(rawH * clampRatio));
+
+        const canvas = document.createElement("canvas");
+        canvas.width = targetW;
+        canvas.height = targetH;
+        const ctx = canvas.getContext("2d");
+        if (!ctx) {
+          reject(new Error("Canvas 2D context unavailable"));
+          return;
+        }
+        ctx.imageSmoothingEnabled = true;
+        ctx.imageSmoothingQuality = "high";
+        const satBoost = mode === "colorize" ? 1.28 + (level - 1) * 0.22 : 1.18 + (level - 1) * 0.14;
+        const contrastBoost = 1.12 + (level - 1) * 0.06;
+        const brightVal = Math.max(0.75, Math.min(1.3, 1.02 + brightnessDelta));
+        ctx.filter = `contrast(${contrastBoost.toFixed(2)}) saturate(${satBoost.toFixed(2)}) brightness(${brightVal.toFixed(2)})`;
+        ctx.drawImage(img, 0, 0, targetW, targetH);
+
+        if (mode === "colorize") {
+          const imgData = ctx.getImageData(0, 0, targetW, targetH);
+          const d = imgData.data;
+          const strength = 0.85 + (level - 1) * 0.35; // 0.85 -> 1.20 -> 1.55
+          for (let i = 0; i < d.length; i += 4) {
+            const r = d[i];
+            const g = d[i + 1];
+            const b = d[i + 2];
+            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
+            const sat = Math.max(r, g, b) - Math.min(r, g, b);
+            // Deep black-point contrast S-curve
+            const stretched = Math.max(0, Math.min(255, (lum - 128) * (1.06 + (level - 1) * 0.05) + 128));
+
+            if (sat < 18) {
+              // Multi-zone natural color mapping for B&W / low-chroma pixels
+              const pxIndex = i >> 2;
+              const yNorm = Math.floor(pxIndex / targetW) / Math.max(1, targetH);
+              let nr = stretched;
+              let ng = stretched;
+              let nb = stretched;
+
+              if (stretched > 188) {
+                // Highlights: bright sky/ivory daylight
+                nr = stretched * (1.02 + 0.02 * strength);
+                ng = stretched * 1.01;
+                nb = stretched * (0.97 + (yNorm < 0.35 ? 0.07 * strength : 0));
+              } else if (stretched > 118) {
+                // Mid-high luminance: natural warm skin & daylight tones
+                nr = stretched * (1 + 0.17 * strength);
+                ng = stretched * (1 + 0.03 * strength);
+                nb = stretched * (1 - 0.14 * strength);
+              } else if (stretched > 55) {
+                // Lower-mid luminance: rich vibrant fabric / foliage hues
+                if (yNorm > 0.55) {
+                  // Lower frame garments/objects: rich royal-teal / warm crimson vibrancy
+                  nr = stretched * (1 - 0.06 * strength);
+                  ng = stretched * (1 + 0.08 * strength);
+                  nb = stretched * (1 + 0.18 * strength);
+                } else {
+                  // Upper-mid background/foliage: natural emerald-warmth
+                  nr = stretched * (1 + 0.05 * strength);
+                  ng = stretched * (1 + 0.12 * strength);
+                  nb = stretched * (1 - 0.08 * strength);
+                }
+              } else {
+                // Deep shadows: crisp cool black-point anchor
+                nr = stretched * 0.92;
+                ng = stretched * 0.96;
+                nb = stretched * (1.05 + 0.05 * strength);
+              }
+
+              d[i] = Math.max(0, Math.min(255, Math.round(nr)));
+              d[i + 1] = Math.max(0, Math.min(255, Math.round(ng)));
+              d[i + 2] = Math.max(0, Math.min(255, Math.round(nb)));
+            } else if (level > 1) {
+              // Boost chroma on already-colored pixels on progressive passes
+              const chromaBoost = 1 + (level - 1) * 0.25;
+              d[i] = Math.max(0, Math.min(255, Math.round(lum + (r - lum) * chromaBoost)));
+              d[i + 1] = Math.max(0, Math.min(255, Math.round(lum + (g - lum) * chromaBoost)));
+              d[i + 2] = Math.max(0, Math.min(255, Math.round(lum + (b - lum) * chromaBoost)));
+            }
+          }
+          ctx.putImageData(imgData, 0, 0);
+        }
+
+        resolve(canvas.toDataURL("image/png"));
+      } catch (err) {
+        reject(err);
+      }
+    };
+    img.onerror = () => reject(new Error("Failed to load uploaded image"));
+    img.src = dataUrl;
+  });
 }
 
 const brain = new CloudBrainService();
@@ -153,12 +271,14 @@ const MemoizedChatMessage = memo(function MemoizedChatMessage({
   copied,
   onSpeak,
   onCopy,
+  onSelectTool,
 }: {
   msg: ChatMessage;
   isStreamingPlaceholder: boolean;
   copied: boolean;
   onSpeak: (text: string) => void;
   onCopy: (id: string, text: string) => void;
+  onSelectTool?: (toolId: AnyCraftToolId) => void;
 }) {
   return (
     <div
@@ -189,7 +309,32 @@ const MemoizedChatMessage = memo(function MemoizedChatMessage({
           </div>
         )}
 
+        {msg.role === "user" && msg.imageUrl && (
+          <div className="mb-2">
+            <img
+              src={msg.imageUrl}
+              alt="Uploaded attachment"
+              className="max-h-52 max-w-full rounded-2xl border border-cyan-300/30 object-contain bg-black/30 shadow-md"
+            />
+          </div>
+        )}
+
         <p className="whitespace-pre-wrap">{msg.text || (isStreamingPlaceholder ? "Thinking..." : "")}</p>
+
+        {msg.role === "assistant" && msg.suggestedTools && msg.suggestedTools.length > 0 && onSelectTool && (
+          <div className="mt-2.5 flex flex-wrap gap-1.5">
+            {msg.suggestedTools.map((tool) => (
+              <button
+                key={tool.id}
+                type="button"
+                onClick={() => onSelectTool(tool.id)}
+                className="px-2.5 py-1 rounded-full bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/45 text-[11px] font-bold text-cyan-100 transition cursor-pointer"
+              >
+                {tool.label}
+              </button>
+            ))}
+          </div>
+        )}
 
         {msg.role === "assistant" && msg.agentLogs && msg.agentLogs.length > 0 && (
           <div className="mt-2.5 space-y-1 rounded-xl bg-black/35 border border-white/10 p-2.5 text-[11px] font-mono">
@@ -252,6 +397,21 @@ const MemoizedChatMessage = memo(function MemoizedChatMessage({
             >
               {copied ? <Check size={13} className="text-emerald-400" /> : <Copy size={13} />}
             </button>
+            {/```[\s\S]*?```/.test(msg.text) && (
+              <button
+                onClick={() => {
+                  const blocks = [...msg.text.matchAll(/```(?:\w+)?\n?([\s\S]*?)```/g)]
+                    .map((m) => m[1].trim())
+                    .filter(Boolean);
+                  onCopy(`${msg.id}_code`, blocks.join("\n\n") || msg.text);
+                }}
+                title="Copy Code"
+                className="inline-flex items-center gap-1 px-2 py-0.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/30 text-cyan-200 text-[11px] font-bold transition"
+              >
+                <Code size={12} />
+                <span>Copy Code</span>
+              </button>
+            )}
           </div>
         )}
       </div>
@@ -277,6 +437,7 @@ export default function App() {
     resolveLocalFallbackProfile()
   );
   useEffect(() => {
+    hydrateBrainConfigOnStartup();
     invoke("set_companion_visible", { visible: false }).catch(() => {});
     invoke("toggle_angel_pet", { visible: false }).catch(() => {});
   }, []);
@@ -407,31 +568,449 @@ export default function App() {
   }, [isAndroidPlatform]);
   const [workshopSubTab, setWorkshopSubTab] = useState<"viewport" | "tools" | "satellite" | "team">("viewport");
   const [activeWorkshopBuild, setActiveWorkshopBuild] = useState<WorkshopBuildState | null>(null);
+  const [creativeStudio, setCreativeStudio] = useState<{
+    active: boolean;
+    kind: "flex" | "photo";
+    prompt: string;
+    uploadedDataUrl: string | null;
+    generatedImageUrl: string | null;
+    generating: boolean;
+    sizeOption: string;
+    colorOption: string;
+    colorIntensityLevel: number;
+    brightnessDelta: number;
+    activeToolId?: AnyCraftToolId;
+    savedPath?: string;
+  } | null>(null);
+  const creativeStudioFileRef = useRef<HTMLInputElement | null>(null);
+  const [attachedFile, setAttachedFile] = useState<{
+    name: string;
+    type: string;
+    dataUrl: string;
+  } | null>(null);
+  const [lastUploadedImageDataUrl, setLastUploadedImageDataUrl] = useState<string | null>(null);
+  const [pendingAnyCraftSuggestion, setPendingAnyCraftSuggestion] = useState<{
+    kind: "bw" | "color";
+    suggestedTool: AnyCraftToolId;
+    dataUrl: string;
+  } | null>(null);
+
+  const executeAnyCraftInStudio = async (
+    toolId: AnyCraftToolId,
+    opts?: {
+      prompt?: string;
+      sourceDataUrl?: string | null;
+      intensityLevel?: number;
+      brightnessDelta?: number;
+    }
+  ) => {
+    const sourceDataUrl =
+      opts?.sourceDataUrl ??
+      attachedFile?.dataUrl ??
+      creativeStudio?.uploadedDataUrl ??
+      lastUploadedImageDataUrl;
+    const promptText = opts?.prompt ?? creativeStudio?.prompt ?? "AnyCraft Studio Edit";
+    const level = Math.max(1, Math.min(3, opts?.intensityLevel ?? creativeStudio?.colorIntensityLevel ?? 1));
+    const bright = opts?.brightnessDelta ?? creativeStudio?.brightnessDelta ?? 0;
+    const isPhoto = toolId !== "anycraft-poster";
+
+    setPendingAnyCraftSuggestion(null);
+    setCreativeStudio({
+      active: true,
+      kind: isPhoto ? "photo" : "flex",
+      prompt: promptText,
+      uploadedDataUrl: sourceDataUrl || null,
+      generatedImageUrl: creativeStudio?.generatedImageUrl || null,
+      generating: true,
+      sizeOption: toolId === "anycraft-upscale" ? "4K Upscale" : isPhoto ? `Colorize L${level}` : "1200×1800 Flex",
+      colorOption: "Natural True Color",
+      colorIntensityLevel: level,
+      brightnessDelta: bright,
+      activeToolId: toolId,
+    });
+    if (!isMobileViewport) {
+      setWorkspaceMode("workshop");
+      setWorkshopSubTab("viewport");
+    }
+
+    try {
+      const result = await runAnyCraftTool(toolId, {
+        prompt: promptText,
+        sourceImageDataUrl: sourceDataUrl,
+        intensityLevel: level,
+        brightnessDelta: bright,
+      });
+      let savedPath = "";
+      if (!isMobileViewport && result.imageUrl.startsWith("data:image/")) {
+        try {
+          savedPath = await invoke<string>("save_studio_image_png", { base64Png: result.imageUrl });
+        } catch {}
+      }
+      setCreativeStudio((prev) =>
+        prev
+          ? {
+              ...prev,
+              generatedImageUrl: result.imageUrl,
+              generating: false,
+              colorIntensityLevel: level,
+              brightnessDelta: bright,
+              activeToolId: toolId,
+              savedPath,
+            }
+          : prev
+      );
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `assistant_anycraft_${Date.now()}`,
+          role: "assistant",
+          text: `உங்கள் AnyCraft டிசைன் தயாராகிவிட்டது! (${result.usedEngine})${
+            savedPath ? `\n\n📁 Saved to: ${savedPath}` : ""
+          }`,
+          actionExecuted: result.usedEngine,
+          generatedImageUrl: result.imageUrl,
+          generatedImagePrompt: promptText,
+          timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        },
+      ]);
+      if (!voiceMuted) {
+        voiceRef.current?.speak("உங்கள் புகைப்படம் தயாராகிவிட்டது, ராஜா!", () => setSpeaking(true), () => {
+          setSpeaking(false);
+          rearmAfterTts();
+        });
+      }
+    } catch (err: any) {
+      setCreativeStudio((prev) => (prev ? { ...prev, generating: false } : prev));
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `assistant_anycraft_err_${Date.now()}`,
+          role: "assistant",
+          text: `AnyCraft Studio processing failed: ${err?.message || err}`,
+          timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        },
+      ]);
+    }
+  };
+
+  const handleImageUploadWithProactiveSuggestion = async (
+    name: string,
+    type: string,
+    dataUrl: string,
+    openStudioImmediately = false
+  ) => {
+    setAttachedFile({ name, type: type || "image/png", dataUrl });
+    setLastUploadedImageDataUrl(dataUrl);
+    if (openStudioImmediately) {
+      setCreativeStudio((prev) =>
+        prev
+          ? { ...prev, uploadedDataUrl: dataUrl, generatedImageUrl: null }
+          : {
+              active: true,
+              kind: "photo",
+              prompt: name,
+              uploadedDataUrl: dataUrl,
+              generatedImageUrl: null,
+              generating: false,
+              sizeOption: "True Colorize",
+              colorOption: "Natural True Color",
+              colorIntensityLevel: 1,
+              brightnessDelta: 0,
+              activeToolId: "anycraft-colorize",
+            }
+      );
+    }
+
+    const { isMonochrome } = await detectImageMonochrome(dataUrl);
+    const suggestedTool: AnyCraftToolId = isMonochrome ? "anycraft-colorize" : "anycraft-bg-remove";
+    setPendingAnyCraftSuggestion({ kind: isMonochrome ? "bw" : "color", suggestedTool, dataUrl });
+
+    const suggestionText = isMonochrome
+      ? "இது கருப்பு-வெள்ளை புகைப்படமாக உள்ளது ராஜா. AnyCraft-ன் **AI Photo Colorizer & 4K Restorer** டூலைப் பயன்படுத்தி இதை முழு வண்ணப் புகைப்படமாக மாற்றட்டுமா?"
+      : "புகைப்படம் தயாராக உள்ளது! AnyCraft-ன் **Background Remover**, **4K HD Upscaler**, அல்லது **Flex/Poster Designer** டூல்களில் எதைப் பயன்படுத்தி எடிட் செய்யட்டுமா?";
+
+    const suggestedChips: { id: AnyCraftToolId; label: string }[] = isMonochrome
+      ? [
+          { id: "anycraft-colorize", label: "Colorize & Restore" },
+          { id: "anycraft-upscale", label: "4K Upscale" },
+        ]
+      : [
+          { id: "anycraft-bg-remove", label: "Background Remover" },
+          { id: "anycraft-upscale", label: "4K HD Upscaler" },
+          { id: "anycraft-poster", label: "Flex/Poster Designer" },
+        ];
+
+    setMessages((prev) => [
+      ...prev,
+      {
+        id: `assistant_suggest_${Date.now()}`,
+        role: "assistant",
+        text: suggestionText,
+        actionExecuted: "AnyCraft Smart Suggestion",
+        suggestedTools: suggestedChips,
+        timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+      },
+    ]);
+    if (!voiceMuted) {
+      voiceRef.current?.speak(suggestionText, () => setSpeaking(true), () => {
+        setSpeaking(false);
+        rearmAfterTts();
+      });
+    }
+  };
+
+  const handleCreativeStudioUpload = (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    const reader = new FileReader();
+    reader.onload = () => {
+      if (typeof reader.result === "string") {
+        setCreativeStudio((prev) =>
+          prev ? { ...prev, uploadedDataUrl: reader.result as string } : prev
+        );
+      }
+    };
+    reader.readAsDataURL(file);
+  };
+
+  const handleCreativeStudioGenerate = async () => {
+    if (!creativeStudio || creativeStudio.generating) return;
+    setCreativeStudio((prev) => (prev ? { ...prev, generating: true } : prev));
+    try {
+      const studioPrompt = `${creativeStudio.prompt} | Style/Color: ${creativeStudio.colorOption} | Format: ${creativeStudio.sizeOption}${
+        creativeStudio.uploadedDataUrl ? " | Reference photo uploaded by user" : ""
+      }`;
+      let outputUrl = "";
+      let usedEngine = "Canvas HD Studio";
+      if (creativeStudio.uploadedDataUrl) {
+        const mode: "colorize" | "4k" =
+          /color|கலர்|true colorize/i.test(`${creativeStudio.prompt} ${creativeStudio.sizeOption}`)
+            ? "colorize"
+            : "4k";
+        outputUrl = await enhanceImageCanvas(
+          creativeStudio.uploadedDataUrl,
+          mode,
+          creativeStudio.colorIntensityLevel || 1,
+          creativeStudio.brightnessDelta || 0
+        );
+        usedEngine = mode === "colorize" ? `Canvas Colorize HD L${creativeStudio.colorIntensityLevel || 1}` : "Canvas 4K Upscaler";
+      } else {
+        const generated = await generatePosterOrImage(studioPrompt);
+        outputUrl = generated.imageUrl;
+        usedEngine = generated.usedEngine;
+      }
+
+      let savedPath = "";
+      if (!isMobileViewport && outputUrl.startsWith("data:image/")) {
+        try {
+          savedPath = await invoke<string>("save_studio_image_png", { base64Png: outputUrl });
+        } catch {}
+      }
+
+      setCreativeStudio((prev) =>
+        prev ? { ...prev, generatedImageUrl: outputUrl, generating: false } : prev
+      );
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `assistant_studio_${Date.now()}`,
+          role: "assistant",
+          text: `உங்கள் ${creativeStudio.kind === "photo" ? "Photo Studio" : "Flex/Poster"} டிசைன் தயாராகிவிட்டது! (${usedEngine})${
+            savedPath ? `\n\n📁 Saved to: ${savedPath}` : ""
+          }`,
+          actionExecuted: `3D Creative Studio (${usedEngine})`,
+          generatedImageUrl: outputUrl,
+          generatedImagePrompt: studioPrompt,
+          timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        },
+      ]);
+      if (!voiceMuted) {
+        voiceRef.current?.speak("உங்கள் டிசைன் தயாராகிவிட்டது, ராஜா!", () => setSpeaking(true), () => {
+          setSpeaking(false);
+          rearmAfterTts();
+        });
+      }
+    } catch (err: any) {
+      setCreativeStudio((prev) => (prev ? { ...prev, generating: false } : prev));
+      setMessages((prev) => [
+        ...prev,
+        {
+          id: `assistant_studio_err_${Date.now()}`,
+          role: "assistant",
+          text: `Creative Studio generation failed: ${err?.message || err}`,
+          timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+        },
+      ]);
+    }
+  };
+
+  const renderCreativeStudioPanel = () => {
+    if (!creativeStudio?.active) return null;
+    const sizeChoices =
+      creativeStudio.kind === "photo"
+        ? ["HD Restore", "4K Upscale", "True Colorize"]
+        : ["1200×1800 Flex", "1080×1080 Square", "1920×1080 Banner"];
+    const colorChoices =
+      creativeStudio.kind === "photo"
+        ? ["Natural True Color", "Warm Vintage", "Studio Crisp"]
+        : ["Cyan & Gold", "Royal Blue", "Warm Festive"];
+
+    return (
+      <div className="rounded-2xl bg-slate-950/75 border border-cyan-400/35 backdrop-blur-2xl p-3.5 sm:p-4 space-y-3 shadow-xl">
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <Sparkles size={15} className="text-cyan-300" />
+            <span className="text-xs sm:text-sm font-extrabold text-white">
+              {isMobileViewport ? "Creative Studio" : "3D Creative Studio"} —{" "}
+              {creativeStudio.kind === "photo" ? "Photo Colorize & HD Enhance" : "Flex & Poster Designer"}
+            </span>
+          </div>
+          <div className="flex items-center gap-2">
+            <button
+              type="button"
+              onClick={() => {
+                setCreativeStudio(null);
+                setAttachedFile(null);
+                setLastUploadedImageDataUrl(null);
+              }}
+              className="px-2.5 py-1 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/35 text-[11px] font-bold text-rose-200 transition cursor-pointer"
+            >
+              New / Clear Studio
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setCreativeStudio(null);
+                if (!isMobileViewport) setWorkspaceMode("chat");
+              }}
+              className="px-2.5 py-1 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-[11px] font-bold text-cyan-200 transition cursor-pointer"
+            >
+              Back to Main Chat
+            </button>
+          </div>
+        </div>
+
+        <p className="text-xs text-slate-300 line-clamp-2">{creativeStudio.prompt}</p>
+
+        <div className="flex flex-wrap gap-1.5">
+          {sizeChoices.map((sz) => (
+            <button
+              key={sz}
+              type="button"
+              onClick={() => setCreativeStudio((prev) => (prev ? { ...prev, sizeOption: sz } : prev))}
+              className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition cursor-pointer ${
+                creativeStudio.sizeOption === sz
+                  ? "bg-cyan-500/25 border-cyan-400 text-cyan-100"
+                  : "bg-white/5 border-white/10 text-slate-300 hover:text-white"
+              }`}
+            >
+              {sz}
+            </button>
+          ))}
+          {colorChoices.map((clr) => (
+            <button
+              key={clr}
+              type="button"
+              onClick={() => setCreativeStudio((prev) => (prev ? { ...prev, colorOption: clr } : prev))}
+              className={`px-2.5 py-1 rounded-full text-[11px] font-bold border transition cursor-pointer ${
+                creativeStudio.colorOption === clr
+                  ? "bg-emerald-500/25 border-emerald-400 text-emerald-100"
+                  : "bg-white/5 border-white/10 text-slate-300 hover:text-white"
+              }`}
+            >
+              {clr}
+            </button>
+          ))}
+        </div>
+
+        <div className="flex flex-wrap items-center gap-2">
+          <input
+            ref={creativeStudioFileRef}
+            type="file"
+            accept="image/*"
+            className="hidden"
+            onChange={handleCreativeStudioUpload}
+          />
+          <button
+            type="button"
+            onClick={() => creativeStudioFileRef.current?.click()}
+            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/15 border border-white/15 text-xs font-bold text-slate-200 transition cursor-pointer"
+          >
+            <Upload size={13} />
+            <span>{creativeStudio.uploadedDataUrl ? "Change Photo" : "Upload Photo"}</span>
+          </button>
+          <button
+            type="button"
+            disabled={creativeStudio.generating}
+            onClick={handleCreativeStudioGenerate}
+            className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-cyan-500/25 hover:bg-cyan-500/35 disabled:opacity-50 border border-cyan-400/50 text-xs font-bold text-cyan-100 transition cursor-pointer"
+          >
+            <Sparkles size={13} />
+            <span>
+              {creativeStudio.generating
+                ? "Generating..."
+                : creativeStudio.kind === "photo"
+                ? "Enhance / Colorize"
+                : "Generate Design"}
+            </span>
+          </button>
+          {creativeStudio.generatedImageUrl && (
+            <a
+              href={creativeStudio.generatedImageUrl}
+              download={`angel_studio_${Date.now()}.png`}
+              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-xs font-bold text-emerald-200 transition"
+            >
+              <Download size={13} />
+              <span>Download PNG</span>
+            </a>
+          )}
+        </div>
+
+        {(creativeStudio.uploadedDataUrl || creativeStudio.generatedImageUrl) && (
+          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
+            {creativeStudio.uploadedDataUrl && (
+              <div className="space-y-1">
+                <div className="text-[10px] font-bold uppercase text-slate-400">Uploaded Photo</div>
+                <img
+                  src={creativeStudio.uploadedDataUrl}
+                  alt="Uploaded reference"
+                  className="w-full max-h-48 object-contain rounded-xl border border-white/15 bg-black/40"
+                />
+              </div>
+            )}
+            {creativeStudio.generatedImageUrl && (
+              <div className="space-y-1">
+                <div className="text-[10px] font-bold uppercase text-cyan-300">Studio Output</div>
+                <img
+                  src={creativeStudio.generatedImageUrl}
+                  alt="Studio output"
+                  className="w-full max-h-48 object-contain rounded-xl border border-cyan-400/30 bg-black/40"
+                />
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   // AI Voice Global Mute State
   const [voiceMuted, setVoiceMuted] = useState<boolean>(() => {
     return localStorage.getItem("angel_voice_muted") === "true";
   });
 
-  // Focus & Break Coach (pairs with angel_wellness_break_mins)
-  useEffect(() => {
-    const minsStr = localStorage.getItem("angel_wellness_break_mins") || "45";
-    const mins = parseInt(minsStr, 10);
-    let intervalId: number | undefined;
-    if (!isNaN(mins) && mins > 0 && minsStr !== "off") {
-      intervalId = window.setInterval(() => {
-        if (!voiceMuted) {
-          voiceRef.current?.speak(
-            `Raja, it has been ${mins} minutes. Time for a quick stretch and water break!`
-          );
-        }
-      }, mins * 60 * 1000);
-    }
+  // Hourly Wellness & Eye-Rest Reminder (default ON every 60 minutes when idle)
+  const [wellnessMins, setWellnessMins] = useState<string>(
+    () => localStorage.getItem("angel_wellness_break_mins") || "60"
+  );
 
-    return () => {
-      if (intervalId) clearInterval(intervalId);
+  useEffect(() => {
+    const onWellnessChange = (e: any) => {
+      if (e?.detail?.mins) setWellnessMins(String(e.detail.mins));
     };
-  }, [voiceMuted]);
+    window.addEventListener("angel-wellness-config", onWellnessChange);
+    return () => window.removeEventListener("angel-wellness-config", onWellnessChange);
+  }, []);
 
   const handleToggleVoiceMute = () => {
     const next = !voiceMuted;
@@ -739,12 +1318,42 @@ export default function App() {
     }
   };
 
+  useEffect(() => {
+    const mins = parseInt(wellnessMins, 10);
+    let intervalId: number | undefined;
+    if (!isNaN(mins) && mins > 0 && wellnessMins !== "off") {
+      intervalId = window.setInterval(() => {
+        const isIdle =
+          !voiceMuted &&
+          !speaking &&
+          !mainVoiceListening &&
+          !isProcessing &&
+          !voiceRef.current?.isCurrentlySpeaking();
+        if (isIdle) {
+          voiceRef.current?.speak(
+            `ராஜா, ${mins} நிமிஷம் ஆச்சு. கொஞ்சம் தண்ணி குடிச்சு, கண்களுக்கு சின்ன ஓய்வு கொடுங்க!`
+          );
+        }
+      }, mins * 60 * 1000);
+    }
+
+    return () => {
+      if (intervalId) clearInterval(intervalId);
+    };
+  }, [isProcessing, mainVoiceListening, speaking, voiceMuted, wellnessMins]);
+
   // Send Message Handler
   const handleSendMessage = async (textToSend?: string, screenB64?: string) => {
-    const prompt = (textToSend ?? input).trim();
+    const pendingAttachment = attachedFile;
+    const rawPrompt = (textToSend ?? input).trim();
+    const prompt = rawPrompt || (pendingAttachment ? `Uploaded image: ${pendingAttachment.name}` : "");
     if (!prompt || isProcessing) return;
 
     setInput("");
+    if (pendingAttachment) {
+      setLastUploadedImageDataUrl(pendingAttachment.dataUrl);
+      setAttachedFile(null);
+    }
     setShowPlusMenu(false);
     
     setShowModelDropdown(false);
@@ -801,11 +1410,16 @@ export default function App() {
       /ஸ்கிரீன்(?:ல|ல்).*(?:ஆட்|சேர்|போடு)|\b(add|put|show)\s+(?:it\s+)?(?:on|to)\s+(?:the\s+)?screen\b/i.test(
         prompt
       );
+    const isCursorVision =
+      /கர்சர்\s*இருக்குற\s*இடத்துல\s*பாரு|கர்சர்\s*பக்கத்துல\s*என்ன\s*இருக்கு|\bcheck\s+near\s+cursor\b/i.test(
+        prompt
+      );
     if (
       !isUiScreenEditCmd &&
-      (/ஸ்கிரீன்ல\s*என்ன\s*தெரியுது|திரையைப்\s*பார்|பிரவுசர்\s*விண்டோ(?:வைப்\s*பார்|\s*ஷேர்)?|இந்த\s*ஸ்கிரீனைப்\s*பார்|இந்த கோடு எரரைச் சரிசெய்|\b(look at (?:my )?screen|check (?:my )?screen|fix this error|explain this screen|what is on my screen)\b/i.test(
-        prompt
-      ))
+      (isCursorVision ||
+        /ஸ்கிரீன்ல\s*என்ன\s*தெரியுது|திரையைப்\s*பார்|பிரவுசர்\s*விண்டோ(?:வைப்\s*பார்|\s*ஷேர்)?|இந்த\s*ஸ்கிரீனைப்\s*பார்|இந்த கோடு எரரைச் சரிசெய்|\b(look at (?:my )?screen|check (?:my )?screen|fix this error|explain this screen|what is on my screen)\b/i.test(
+          prompt
+        ))
     ) {
       const visionUserMsg: ChatMessage = {
         id: `user_${Date.now()}`,
@@ -817,7 +1431,10 @@ export default function App() {
       setIsProcessing(true);
       try {
         const b64 = screenB64 || (await invoke<string>("capture_screen_base64"));
-        const analysis = await brain.askGemini(prompt, { screenBase64: b64, skipCache: true });
+        const visionPrompt = isCursorVision
+          ? `${prompt}\n\n[Cursor Focus Instruction: Focus specifically on the UI element, text, error, or content directly under or around the mouse cursor on the captured screen and explain it clearly.]`
+          : prompt;
+        const analysis = await brain.askGemini(visionPrompt, { screenBase64: b64, skipCache: true });
         setVisionHudResult({ prompt, answer: analysis, timestamp: formattedTime });
         setMessages((prev) => [
           ...prev,
@@ -955,13 +1572,162 @@ export default function App() {
       setShowAtoZSuite({ open: true, tab: targetTab });
     }
 
-    // Phase 3 Conversational Intent Router: spawn dedicated Acrylic Studio sub-window if matched
-    const photoEnhanceIntent =
-      /colori[sz]e\s*(?:a\s*)?(?:black\s*and\s*white\s*)?photo|black\s*and\s*white\s*photo.*colou?r|photo\s*quality\s*(?:increase|improve)|image\s*quality\s*(?:increase|improve)|quality\s*upscale|enhance.*(?:photo|image)|பிளாக்.*ஒயிட்.*போட்டோ.*கலர/i.test(
+    // Proactive AnyCraft Suggestion Confirmation ("ஆமா பண்ணு", "ஓகே", "கலர் பண்ணு", "yes")
+    if (
+      pendingAnyCraftSuggestion &&
+      /^(ஆமா(\s*பண்ணு)?|சரி(\s*பண்ணு)?|ஓகே|பண்ணு|கலர்\s*பண்ணு|yes|ok|okay|do\s*it|sure)$/i.test(
+        prompt.trim()
+      )
+    ) {
+      const targetTool = pendingAnyCraftSuggestion.suggestedTool;
+      const targetDataUrl = pendingAnyCraftSuggestion.dataUrl;
+      setMessages((prev) => [
+        ...prev,
+        { id: `user_${Date.now()}`, role: "user", text: prompt, timestamp: formattedTime },
+      ]);
+      await executeAnyCraftInStudio(targetTool, {
+        prompt,
+        sourceDataUrl: targetDataUrl,
+        intensityLevel: 1,
+      });
+      return;
+    }
+
+    // Phase 3 Conversational Intent Router: Interactive 3D Creative Studio (Desktop) / Lightweight Studio Card (Mobile)
+    const improveColorIntent =
+      /சேம்\s*அப்படியே\s*இருக்கு|கலர்\s*இன்னும்\s*நல்லா\s*வரல|இன்னும்\s*கலர்\s*பண்ணு|இன்னும்\s*கொஞ்சம்\s*கலர்|கலர்\s*இம்ப்ரூவ்|\b(more\s*color|improve\s*color|enhance\s*again|try\s*again)\b/i.test(
         prompt
       );
+    const bgRemoveIntent =
+      /பேக்கிரவுண்ட்\s*ரிமூவ்|\b(remove\s*background|background\s*remove|bg\s*remove)\b/i.test(prompt);
+    const hasActivePhotoContext = Boolean(
+      creativeStudio?.active || pendingAttachment?.dataUrl || lastUploadedImageDataUrl
+    );
+    const photoLightingIntent =
+      hasActivePhotoContext &&
+      (/லைட்\s*(?:மாதிரி|ஆ|அதிக|கம்மி)|டார்க்\s*(?:ஆ|பண்ணு)|brightness|contrast/i.test(prompt) ||
+        (/லைட்|டார்க்/i.test(prompt) && !/theme|mode|டேஷ்போர்டு|dashboard/i.test(prompt)));
+
+    const photoEnhanceIntent =
+      improveColorIntent ||
+      bgRemoveIntent ||
+      photoLightingIntent ||
+      /கலர்\s*போட்டோ|பிளாக்\s*அண்ட்\s*ஒயிட்|4k|அல்ட்ரா\s*குவாலிட்டி|colori[sz]e\s*(?:a\s*)?(?:black\s*and\s*white\s*)?photo|black\s*and\s*white\s*photo.*colou?r|photo\s*quality\s*(?:increase|improve)|image\s*quality\s*(?:increase|improve)|quality\s*upscale|enhance.*(?:photo|image)|பிளாக்.*ஒயிட்.*போட்டோ.*கலர/i.test(
+        prompt
+      );
+    const creativeStudioIntent =
+      /பிளக்ஸ்\s*(?:ரெடி|டிசைன்|போஸ்டர்)?|போஸ்டர்\s*டிசைன்|\b(flex\s*design|poster\s*design|anycraft)\b/i.test(
+        prompt
+      );
+
+    if (photoEnhanceIntent) {
+      const sourceImage = pendingAttachment?.dataUrl || creativeStudio?.uploadedDataUrl || lastUploadedImageDataUrl;
+      const userMsg: ChatMessage = {
+        id: `user_${Date.now()}`,
+        role: "user",
+        text: prompt,
+        imageUrl: pendingAttachment?.dataUrl,
+        timestamp: formattedTime,
+      };
+      if (!sourceImage) {
+        const askUploadReply =
+          "கருப்பு-வெள்ளை புகைப்படத்தை கலராகவோ 4K தரமாகவோ மாற்ற, முதலில் கீழே உள்ள '+' பொத்தானை அழுத்தி உங்கள் புகைப்படத்தை அப்லோட் செய்யுங்கள். அப்லோட் செய்ததும் உடனே மாற்றித் தருகிறேன்.";
+        setMessages((prev) => [
+          ...prev,
+          userMsg,
+          {
+            id: `assistant_${Date.now() + 1}`,
+            role: "assistant",
+            text: askUploadReply,
+            timestamp: formattedTime,
+          },
+        ]);
+        if (!voiceMuted) {
+          voiceRef.current?.speak(askUploadReply, () => setSpeaking(true), () => {
+            setSpeaking(false);
+            rearmAfterTts();
+          });
+        }
+        return;
+      }
+
+      setMessages((prev) => [...prev, userMsg]);
+      const toolId: AnyCraftToolId = bgRemoveIntent
+        ? "anycraft-bg-remove"
+        : improveColorIntent || photoLightingIntent || /color|கலர்|பிளாக்\s*அண்ட்\s*ஒயிட்/i.test(prompt)
+        ? "anycraft-colorize"
+        : "anycraft-upscale";
+      const nextLevel = improveColorIntent
+        ? Math.min(3, (creativeStudio?.colorIntensityLevel || 1) + 1)
+        : creativeStudio?.colorIntensityLevel || 1;
+      const nextBrightness = photoLightingIntent
+        ? /டார்க்|dark|கம்மி|dim/i.test(prompt)
+          ? Math.max(-0.24, (creativeStudio?.brightnessDelta || 0) - 0.08)
+          : Math.min(0.24, (creativeStudio?.brightnessDelta || 0) + 0.08)
+        : creativeStudio?.brightnessDelta || 0;
+
+      setIsProcessing(true);
+      try {
+        await executeAnyCraftInStudio(toolId, {
+          prompt,
+          sourceDataUrl: sourceImage,
+          intensityLevel: nextLevel,
+          brightnessDelta: nextBrightness,
+        });
+      } finally {
+        setIsProcessing(false);
+      }
+      return;
+    }
+
+    if (creativeStudioIntent) {
+      const studioKind: "flex" | "photo" = /போட்டோ|photo/i.test(prompt) ? "photo" : "flex";
+      const confirmReply =
+        "3D Creative Studio தயாராக உள்ளது! இந்த பிளக்ஸ்/டிசைனை எந்த அளவு மற்றும் நிறத்தில் உருவாக்கட்டுமா? அல்லது உங்கள் புகைப்படத்தை இங்கே அப்லோட் செய்கிறீர்களா?";
+      const userMsg: ChatMessage = {
+        id: `user_${Date.now()}`,
+        role: "user",
+        text: prompt,
+        imageUrl: pendingAttachment?.dataUrl,
+        timestamp: formattedTime,
+      };
+      setCreativeStudio({
+        active: true,
+        kind: studioKind,
+        prompt,
+        uploadedDataUrl: pendingAttachment?.dataUrl || null,
+        generatedImageUrl: null,
+        generating: false,
+        sizeOption: studioKind === "photo" ? "HD Restore" : "1200×1800 Flex",
+        colorOption: studioKind === "photo" ? "Natural True Color" : "Cyan & Gold",
+        colorIntensityLevel: 1,
+        brightnessDelta: 0,
+      });
+      if (!isMobileViewport) {
+        setWorkspaceMode("workshop");
+        setWorkshopSubTab("viewport");
+      }
+      setMessages((prev) => [
+        ...prev,
+        userMsg,
+        {
+          id: `assistant_${Date.now() + 1}`,
+          role: "assistant",
+          text: confirmReply,
+          actionExecuted: isMobileViewport ? "Mobile Creative Studio" : "3D Creative Studio",
+          timestamp: formattedTime,
+        },
+      ]);
+      if (!voiceMuted) {
+        voiceRef.current?.speak(confirmReply, () => setSpeaking(true), () => {
+          setSpeaking(false);
+          rearmAfterTts();
+        });
+      }
+      return;
+    }
     const studioIntent = detectStudioIntent(prompt);
-    if (studioIntent.matched && studioIntent.studioType && !photoEnhanceIntent) {
+    if (studioIntent.matched && studioIntent.studioType) {
       spawnStudio(studioIntent.studioType, prompt).catch(() => {});
     }
 
@@ -970,6 +1736,7 @@ export default function App() {
       id: userMsgId,
       role: "user",
       text: prompt,
+      imageUrl: pendingAttachment?.dataUrl,
       timestamp: formattedTime,
     };
 
@@ -1002,8 +1769,10 @@ export default function App() {
     setMessages([...updatedUserMsgs, initialAssistantMsg]);
 
     // 0A. Direct Prompt / Voice Theme Toggle ("light mode", "dark mode", "டார்க் ஆ இருக்கு லைட் கலருக்கு மாத்து")
-    const isLightCmd = /லைட்|light\s*(mode|theme|color)|bright\s*theme/i.test(prompt);
-    const isDarkCmd = /டார்க்\s*(மோடு|கலர்|theme)|dark\s*(mode|theme|color)/i.test(prompt) && !isLightCmd;
+    const isLightCmd =
+      !creativeStudio?.active && /லைட்|light\s*(mode|theme|color)|bright\s*theme/i.test(prompt);
+    const isDarkCmd =
+      !creativeStudio?.active && /டார்க்\s*(மோடு|கலர்|theme)|dark\s*(mode|theme|color)/i.test(prompt) && !isLightCmd;
     if (isLightCmd || isDarkCmd) {
       const nextTheme: "light" | "dark" = isLightCmd ? "light" : "dark";
       setDashboardTheme(nextTheme);
@@ -1024,40 +1793,6 @@ export default function App() {
       ]);
       setIsProcessing(false);
       voiceRef.current?.speak(confirmMsg, () => setSpeaking(true), () => setSpeaking(false));
-      return;
-    }
-
-    if (photoEnhanceIntent) {
-      try {
-        await spawnStudio("anycraft", prompt);
-        const studioReply =
-          "நிச்சயமாக! உங்கள் கருப்பு-வெள்ளை புகைப்படத்தை வண்ணமயமாக்கவும் (Colorize), தரத்தை உயர்த்தவும் (HD Enhance) AnyCraft Photo Studio-வைத் திறந்துள்ளேன். அங்கே படத்தை அப்லோட் செய்யுங்கள்.";
-        setMessages([
-          ...updatedUserMsgs,
-          {
-            id: assistantMsgId,
-            role: "assistant",
-            text: studioReply,
-            actionExecuted: "AnyCraft Photo Studio Launched",
-            timestamp: formattedTime,
-          },
-        ]);
-        setIsProcessing(false);
-        if (!voiceMuted) {
-          voiceRef.current?.speak(studioReply, () => setSpeaking(true), () => setSpeaking(false));
-        }
-      } catch (error: any) {
-        setMessages([
-          ...updatedUserMsgs,
-          {
-            id: assistantMsgId,
-            role: "assistant",
-            text: `AnyCraft Photo Studio-வைத் திறக்க முடியவில்லை: ${error?.message || error}`,
-            timestamp: formattedTime,
-          },
-        ]);
-        setIsProcessing(false);
-      }
       return;
     }
 
@@ -1827,15 +2562,38 @@ NEVER produce any Python (.py) code or dependencies.`;
         },
       });
 
-      const fullReply = await Promise.race([queryPromise, timeoutPromise]);
+      const rawReply = await Promise.race([queryPromise, timeoutPromise]);
+      let fullReply = rawReply
+        .replace(/பிற்பகல்/g, "மதியம்")
+        .replace(/நள்ளிரவு/g, "இரவு")
+        .replace(/(இரவு|மாலை|மதியம்|காலை)\s+(காலை|மதியம்|மாலை|இரவு|நள்ளிரவு|அதிகாலை|பிற்பகல்)/g, "$1");
       if (chunkRafId !== null) {
         window.cancelAnimationFrame(chunkRafId);
         chunkRafId = null;
       }
 
+      // Action Verification Gate: never allow plain-text LLM replies to claim unverified file saves or image exports
+      const isCodingPrompt =
+        /கோடு\s*எழுது|fix\s*code\s*error|\b(write\s*code|fix\s*(?:this\s*)?code|debug\s*code)\b/i.test(prompt);
+      if (
+        !isCodingPrompt &&
+        /(saved\s+(?:to|in)\s+(?:your\s+)?(?:designated\s+)?folder|file\s+(?:has\s+been\s+)?saved|successfully\s+exported|சேமிக்கப்பட்டுவிட்டது|ஃபோல்டரில்\s*சேமி)/i.test(
+          fullReply
+        )
+      ) {
+        fullReply +=
+          "\n\n⚠️ [Action Verification]: எந்தவொரு கோப்பும் (File/Image) தானாகச் சேமிக்கப்படவில்லை. உண்மையான படம் அல்லது கோப்பை உருவாக்க Studio அல்லது File Tool வழியாக இயக்கவும்.";
+      }
+
       const finalMsgs = [
         ...updatedUserMsgs,
-        { id: assistantMsgId, role: "assistant" as const, text: fullReply, timestamp: formattedTime },
+        {
+          id: assistantMsgId,
+          role: "assistant" as const,
+          text: fullReply,
+          actionExecuted: isCodingPrompt ? "Coding Sub-Agent" : undefined,
+          timestamp: formattedTime,
+        },
       ];
       setMessages(finalMsgs);
       if (activeSessionId) {
@@ -2387,10 +3145,38 @@ NEVER produce any Python (.py) code or dependencies.`;
               ) : (
                 <div className="flex-1 min-h-0">
                   <WorkshopStagePanel
-                    onClose={() => setWorkspaceMode("chat")}
+                    onClose={() => {
+                      setCreativeStudio(null);
+                      setWorkspaceMode("chat");
+                    }}
                     onVoiceSpeak={(t) => voiceRef.current?.speak(t, () => setSpeaking(true), () => setSpeaking(false))}
                     activeBuild={activeWorkshopBuild}
                     onTriggerPrompt={(p, img) => handleSendMessage(p, img)}
+                    anycraftStudio={creativeStudio}
+                    onAnyCraftRunTool={(toolId) => executeAnyCraftInStudio(toolId)}
+                    onAnyCraftBoostColor={() =>
+                      executeAnyCraftInStudio(creativeStudio?.activeToolId || "anycraft-colorize", {
+                        intensityLevel: Math.min(3, (creativeStudio?.colorIntensityLevel || 1) + 1),
+                      })
+                    }
+                    onAnyCraftUpload={(e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      const reader = new FileReader();
+                      reader.onload = () => {
+                        if (typeof reader.result === "string") {
+                          handleImageUploadWithProactiveSuggestion(file.name, file.type, reader.result, true);
+                        }
+                      };
+                      reader.readAsDataURL(file);
+                      e.target.value = "";
+                    }}
+                    onAnyCraftClear={() => {
+                      setCreativeStudio(null);
+                      setAttachedFile(null);
+                      setLastUploadedImageDataUrl(null);
+                      setPendingAnyCraftSuggestion(null);
+                    }}
                   />
                 </div>
               )}
@@ -2416,6 +3202,7 @@ NEVER produce any Python (.py) code or dependencies.`;
                         copied={copiedId === msg.id}
                         onSpeak={handleSpeakMessage}
                         onCopy={handleCopyText}
+                        onSelectTool={(toolId) => executeAnyCraftInStudio(toolId)}
                       />
                     ))}
                     <div ref={messagesEndRef} />
@@ -2431,12 +3218,37 @@ NEVER produce any Python (.py) code or dependencies.`;
               messages.length > 0 || isMobileViewport ? "mb-2 pb-2" : "mb-10 pb-8"
             }`}
           >
+            {isMobileViewport && creativeStudio?.active && renderCreativeStudioPanel()}
             {/* CLEAN MINIMAL PROMPT BOX (Compact when docked) */}
             <div
               className={`rounded-3xl bg-white/[0.04] border border-white/15 backdrop-blur-2xl shadow-[0_8px_40px_rgba(0,0,0,0.65)] flex flex-col relative transition-all duration-200 ${
                 messages.length > 0 ? "px-3.5 py-2 min-h-[46px] gap-1.5" : "px-4 py-3 gap-2"
               }`}
             >
+              {attachedFile?.dataUrl && (
+                <div className="flex items-center gap-2.5 p-1.5 rounded-2xl bg-black/35 border border-cyan-400/30 w-fit max-w-full">
+                  <img
+                    src={attachedFile.dataUrl}
+                    alt={attachedFile.name}
+                    className="w-12 h-12 rounded-xl object-cover border border-white/15 shrink-0"
+                  />
+                  <div className="min-w-0 pr-1">
+                    <div className="text-[11px] font-bold text-cyan-100 truncate max-w-[180px]">
+                      {attachedFile.name}
+                    </div>
+                    <div className="text-[10px] text-slate-400">Ready for AI / Studio</div>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={() => setAttachedFile(null)}
+                    title="Remove attachment"
+                    className="p-1 rounded-full hover:bg-white/10 text-slate-400 hover:text-white transition"
+                  >
+                    <X size={13} />
+                  </button>
+                </div>
+              )}
+
               {/* Top / Main Area: Clean auto-expanding text input (live Tamil voice streams directly here) */}
               <textarea
                 rows={1}
@@ -2562,12 +3374,23 @@ NEVER produce any Python (.py) code or dependencies.`;
                 <input
                   ref={fileInputRef}
                   type="file"
-                  multiple
+                  accept="image/*,.pdf,.txt,.md,.json,.csv"
                   className="hidden"
                   onChange={(e) => {
                     const files = e.target.files;
                     if (files && files.length > 0) {
-                      handleSendMessage(`Attached file: ${files[0].name}`);
+                      const file = files[0];
+                      if (file.type.startsWith("image/") || /\.(png|jpe?g|webp|gif|bmp)$/i.test(file.name)) {
+                        const reader = new FileReader();
+                        reader.onload = () => {
+                          if (typeof reader.result === "string") {
+                            handleImageUploadWithProactiveSuggestion(file.name, file.type, reader.result, false);
+                          }
+                        };
+                        reader.readAsDataURL(file);
+                      } else {
+                        handleSendMessage(`Attached file: ${file.name}`);
+                      }
                     }
                     e.target.value = "";
                   }}

@@ -475,10 +475,24 @@ export class AngelVoiceEngine {
       return;
     }
 
-    const cleanText = text
+    let cleanText = text
       .replace(/\[ACTION:[^\]]+\]/g, "")
       .replace(/[*#_`]/g, "")
+      .replace(/(இரவு|மாலை|மதியம்|காலை)\s+(காலை|மதியம்|மாலை|இரவு|நள்ளிரவு|அதிகாலை|பிற்பகல்)/g, "$1")
+      .replace(/பிற்பகல்/g, "மதியம்")
+      .replace(/நள்ளிரவு/g, "இரவு")
+      .replace(/(இரவு|மாலை|மதியம்|காலை)\s+(காலை|மதியம்|மாலை|இரவு|நள்ளிரவு|அதிகாலை|பிற்பகல்)/g, "$1")
       .trim();
+
+    // If a Tamil time-of-day period is already present, skip any AM/PM or bare-hour period insertions
+    const hasTamilPeriod = /(காலை|மதியம்|மாலை|இரவு)/.test(cleanText);
+    if (!hasTamilPeriod) {
+      cleanText = cleanText
+        .replace(/\b(\d{1,2}:\d{2})\s*AM\b/gi, "காலை $1")
+        .replace(/\b(\d{1,2}:\d{2})\s*PM\b/gi, "மாலை $1");
+    } else {
+      cleanText = cleanText.replace(/\b(\d{1,2}(?::\d{2})?)\s*(?:AM|PM)\b/gi, "$1");
+    }
 
     if (!cleanText) {
       onEnd?.();

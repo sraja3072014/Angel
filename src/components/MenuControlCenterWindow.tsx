@@ -50,6 +50,12 @@ import {
 import { useUiStrings, UiLanguage } from "../i18n/uiStrings";
 import { speakText } from "../services/voiceEngine";
 import {
+  ANYCRAFT_SKILLS,
+  AnyCraftToolId,
+  isAnyCraftSkillEnabled,
+  setAnyCraftSkillEnabled,
+} from "../services/anycraftStudio";
+import {
   PluginSourceType,
   AngelForgedPlugin,
   SecurityAuditResult,
@@ -82,6 +88,9 @@ import {
   backupToGitHubGist,
   restoreFromGitHubGist,
   testDiscordBridge,
+  CustomCloudProvider,
+  loadCustomCloudProviders,
+  saveCustomCloudProviders,
 } from "../services/cloudBrain";
 import { ModelRoutingAuditPanel } from "./ModelRoutingAuditPanel";
 import { AngelProviderCardsPanel } from "./AngelProviderCardsPanel";
@@ -212,7 +221,7 @@ export function MenuControlCenterWindow({
   const [newRemNote, setNewRemNote] = useState("");
 
   const [breakIntervalMins, setBreakIntervalMins] = useState<string>(() => {
-    return localStorage.getItem("angel_wellness_break_mins") || "45";
+    return localStorage.getItem("angel_wellness_break_mins") || "60";
   });
 
   // Section 2: Smart Auto-Routing Toggle
@@ -440,6 +449,77 @@ export function MenuControlCenterWindow({
   const [discoveringGeminiModels, setDiscoveringGeminiModels] = useState<boolean>(false);
   const [googleLiveEnabled, setGoogleLiveEnabled] = useState<boolean>(() => isGoogleLiveModeEnabled());
   const [googleLiveStatus, setGoogleLiveStatus] = useState<GoogleLiveStatus>("Fallback / Ready");
+  const [customCloudProviders, setCustomCloudProviders] = useState<CustomCloudProvider[]>(() =>
+    loadCustomCloudProviders()
+  );
+  const [customName, setCustomName] = useState("");
+  const [customBaseUrl, setCustomBaseUrl] = useState("");
+  const [customApiKey, setCustomApiKey] = useState("");
+  const [customModelName, setCustomModelName] = useState("");
+  const [editingCustomId, setEditingCustomId] = useState<string | null>(null);
+  const [testingCustomId, setTestingCustomId] = useState<string | null>(null);
+  const [customProviderStatus, setCustomProviderStatus] = useState<Record<string, { ok: boolean; message: string }>>({});
+
+  const handleSaveCustomCloudProvider = () => {
+    const name = customName.trim();
+    const baseUrl = customBaseUrl.trim();
+    const apiKey = customApiKey.trim();
+    const modelName = customModelName.trim() || "gpt-4o-mini";
+    if (!name || !baseUrl) {
+      showToast("Provider Name and Base URL are required.");
+      return;
+    }
+    const nextItem: CustomCloudProvider = {
+      id: editingCustomId || `custom_${Date.now()}`,
+      name,
+      baseUrl,
+      apiKey,
+      modelName,
+      enabled: true,
+    };
+    const nextList = editingCustomId
+      ? customCloudProviders.map((c) => (c.id === editingCustomId ? nextItem : c))
+      : [...customCloudProviders, nextItem];
+    setCustomCloudProviders(nextList);
+    saveCustomCloudProviders(nextList);
+    setProviders(loadAIProviders());
+    setEditingCustomId(null);
+    setCustomName("");
+    setCustomBaseUrl("");
+    setCustomApiKey("");
+    setCustomModelName("");
+    showToast(`Saved Custom Cloud Provider: ${name}`);
+  };
+
+  const handleDeleteCustomCloudProvider = (id: string) => {
+    const nextList = customCloudProviders.filter((c) => c.id !== id);
+    setCustomCloudProviders(nextList);
+    saveCustomCloudProviders(nextList);
+    setProviders(loadAIProviders());
+    showToast("Deleted Custom Cloud Provider.");
+  };
+
+  const handleTestCustomCloudProvider = async (cp: CustomCloudProvider) => {
+    setTestingCustomId(cp.id);
+    const cleanBase = cp.baseUrl.trim().replace(/\/+$/, "");
+    const endpoint = cleanBase.endsWith("/chat/completions") ? cleanBase : `${cleanBase}/chat/completions`;
+    const res = await testProviderConnection({
+      id: cp.id,
+      name: cp.name,
+      category: "cloud",
+      apiKey: cp.apiKey,
+      endpoint,
+      defaultModel: cp.modelName,
+      availableModels: [cp.modelName],
+      enabled: true,
+      status: "ready",
+      description: "",
+      capabilities: [],
+    });
+    setCustomProviderStatus((prev) => ({ ...prev, [cp.id]: { ok: res.ok, message: res.message } }));
+    setTestingCustomId(null);
+    showToast(`${cp.name}: ${res.message}`);
+  };
 
   useEffect(() => {
     const onLiveStatus = (e: any) => {
@@ -1146,6 +1226,15 @@ export function MenuControlCenterWindow({
       adminRequired: false,
       status: "active",
     },
+    ...ANYCRAFT_SKILLS.map((s) => ({
+      id: s.id,
+      name: s.name,
+      description: s.description,
+      category: "anycraft",
+      command: s.command,
+      adminRequired: false,
+      status: isAnyCraftSkillEnabled(s.id) ? ("active" as const) : ("standby" as const),
+    })),
   ];
   const [skillsList, setSkillsList] = useState<SkillItem[]>(initialSkills);
   const [skillRunning, setSkillRunning] = useState<string | null>(null);
@@ -1808,22 +1897,22 @@ export function MenuControlCenterWindow({
                   </div>
                 </div>
 
-                {/* WELLNESS BREAK TIMER */}
+                {/* HOURLY WELLNESS & EYE-REST REMINDER */}
                 <div className="p-4 rounded-xl bg-white/5 border border-white/10 flex flex-wrap items-center justify-between gap-3">
                   <div>
                     <div className="text-xs font-bold text-white flex items-center gap-2">
                       <Clock size={14} className="text-emerald-400" />
-                      <span>{ui.labels.breakTimer}</span>
+                      <span>Hourly Wellness &amp; Eye-Rest Reminder</span>
                     </div>
                     <p className="text-[11px] text-slate-400 mt-0.5">
-                      Gentle hydration &amp; eye-rest voice alerts during uninterrupted work.
+                      Gentle Tamil/Tanglish hydration &amp; eye-rest voice alerts when idle (never interrupts active calls).
                     </p>
                   </div>
                   <div className="flex items-center gap-1.5">
                     {[
-                      { id: "30", label: "30 mins" },
+                      { id: "60", label: "Hourly (60m)" },
                       { id: "45", label: "45 mins" },
-                      { id: "60", label: "60 mins" },
+                      { id: "30", label: "30 mins" },
                       { id: "off", label: "Off" },
                     ].map((opt) => (
                       <button
@@ -1831,7 +1920,8 @@ export function MenuControlCenterWindow({
                         onClick={() => {
                           setBreakIntervalMins(opt.id);
                           localStorage.setItem("angel_wellness_break_mins", opt.id);
-                          showToast(`Wellness Break Timer set to ${opt.label}`);
+                          window.dispatchEvent(new CustomEvent("angel-wellness-config", { detail: { mins: opt.id } }));
+                          showToast(`Hourly Wellness & Eye-Rest Reminder: ${opt.label}`);
                         }}
                         className={`px-3 py-1 rounded-lg text-xs font-bold border transition ${
                           breakIntervalMins === opt.id
@@ -2645,6 +2735,134 @@ export function MenuControlCenterWindow({
                   </div>
 
                   <AngelProviderCardsPanel />
+
+                  {/* USER-DEFINED CUSTOM AI PROVIDERS (+ Add Custom AI Provider) */}
+                  <div className="rounded-2xl bg-slate-900/75 border border-cyan-400/25 p-4 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-extrabold text-cyan-300 flex items-center gap-1.5">
+                          <Plus size={14} />
+                          <span>+ Add Custom AI Provider (OpenAI-Compatible Cloud BYOK)</span>
+                        </div>
+                        <div className="text-[10.5px] text-slate-400">
+                          Add any cloud endpoint (Provider Name, Base URL, API Key, Model Name) persisted in localStorage.
+                        </div>
+                      </div>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 text-xs">
+                      <input
+                        type="text"
+                        value={customName}
+                        onChange={(e) => setCustomName(e.target.value)}
+                        placeholder="Provider Name (e.g. Together AI)"
+                        className="px-3 py-2 rounded-lg bg-black/40 border border-white/10 text-slate-200 focus:outline-none focus:border-cyan-400"
+                      />
+                      <input
+                        type="url"
+                        value={customBaseUrl}
+                        onChange={(e) => setCustomBaseUrl(e.target.value)}
+                        placeholder="Base URL (e.g. https://api.together.xyz/v1)"
+                        className="px-3 py-2 rounded-lg bg-black/40 border border-white/10 font-mono text-slate-200 focus:outline-none focus:border-cyan-400"
+                      />
+                      <input
+                        type="password"
+                        value={customApiKey}
+                        onChange={(e) => setCustomApiKey(e.target.value)}
+                        placeholder="API Key"
+                        className="px-3 py-2 rounded-lg bg-black/40 border border-white/10 font-mono text-slate-200 focus:outline-none focus:border-cyan-400"
+                      />
+                      <input
+                        type="text"
+                        value={customModelName}
+                        onChange={(e) => setCustomModelName(e.target.value)}
+                        placeholder="Model Name (e.g. meta-llama/Llama-3.3-70B)"
+                        className="px-3 py-2 rounded-lg bg-black/40 border border-white/10 font-mono text-slate-200 focus:outline-none focus:border-cyan-400"
+                      />
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleSaveCustomCloudProvider}
+                        className="px-4 py-1.5 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-200 text-xs font-bold flex items-center gap-1.5"
+                      >
+                        <Plus size={13} />
+                        <span>{editingCustomId ? "Update Custom Provider" : "Add Custom AI Provider"}</span>
+                      </button>
+                      {editingCustomId && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setEditingCustomId(null);
+                            setCustomName("");
+                            setCustomBaseUrl("");
+                            setCustomApiKey("");
+                            setCustomModelName("");
+                          }}
+                          className="px-3 py-1.5 rounded-lg bg-white/5 text-slate-300 text-xs"
+                        >
+                          Cancel
+                        </button>
+                      )}
+                    </div>
+
+                    {customCloudProviders.length > 0 && (
+                      <div className="space-y-2 pt-2 border-t border-white/10">
+                        {customCloudProviders.map((cp) => {
+                          const st = customProviderStatus[cp.id];
+                          return (
+                            <div
+                              key={cp.id}
+                              className="p-2.5 rounded-xl bg-black/40 border border-white/10 flex flex-wrap items-center justify-between gap-2 text-xs"
+                            >
+                              <div>
+                                <div className="font-bold text-white">
+                                  {cp.name} <span className="text-[10px] font-mono text-cyan-300">({cp.modelName})</span>
+                                </div>
+                                <div className="text-[10px] font-mono text-slate-400">{cp.baseUrl}</div>
+                                {st && (
+                                  <div className={`text-[10px] font-mono mt-0.5 ${st.ok ? "text-emerald-300" : "text-rose-300"}`}>
+                                    {st.message}
+                                  </div>
+                                )}
+                              </div>
+                              <div className="flex items-center gap-1.5">
+                                <button
+                                  type="button"
+                                  onClick={() => handleTestCustomCloudProvider(cp)}
+                                  disabled={testingCustomId === cp.id}
+                                  className="px-2.5 py-1 rounded-lg bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-emerald-200 text-[11px] font-bold"
+                                >
+                                  {testingCustomId === cp.id ? "..." : "Test Connection"}
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setEditingCustomId(cp.id);
+                                    setCustomName(cp.name);
+                                    setCustomBaseUrl(cp.baseUrl);
+                                    setCustomApiKey(cp.apiKey);
+                                    setCustomModelName(cp.modelName);
+                                  }}
+                                  className="px-2.5 py-1 rounded-lg bg-white/10 hover:bg-white/20 text-slate-200 text-[11px]"
+                                >
+                                  Edit
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => handleDeleteCustomCloudProvider(cp.id)}
+                                  className="px-2.5 py-1 rounded-lg bg-rose-500/20 hover:bg-rose-500/30 text-rose-200 text-[11px]"
+                                >
+                                  Delete
+                                </button>
+                              </div>
+                            </div>
+                          );
+                        })}
+                      </div>
+                    )}
+                  </div>
 
                   <ModelRoutingAuditPanel brain={cloudBrain} showRouting={true} showAuditLog={true} />
 
@@ -3759,42 +3977,6 @@ export function MenuControlCenterWindow({
             {/* 5. TOOLS, PLUGINS & SMART PROJECT ADVISOR */}
             {(activeTab === "tools" || activeTab === "plugins") && (
               <div className="space-y-6 max-w-3xl">
-                {/* SMART PROJECT TOOL ADVISOR */}
-                <div className="p-5 rounded-2xl bg-white/5 border border-cyan-400/30 space-y-3">
-                  <div className="text-sm font-bold text-white flex items-center gap-2">
-                    <Sparkles size={16} className="text-cyan-400" />
-                    <span>{ui.labels.projectAdvisor}</span>
-                  </div>
-                  <p className="text-[11px] text-slate-400">
-                    Inspects your active workspace (<code className="text-cyan-300">Project_Angel_Tauri</code> / <code className="text-cyan-300">automobile-erp</code>) and recommends one-click zero-Python tools.
-                  </p>
-                  <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5">
-                    {[
-                      {
-                        name: "Grace Church Member & Offering Sync",
-                        target: "Project_Angel_Tauri / Grace Church",
-                        desc: "One-click Supabase offering summary & WhatsApp greeting tool.",
-                      },
-                      {
-                        name: "Automobile ERP Invoice & GST Inspector",
-                        target: "automobile-erp",
-                        desc: "Fast parts inventory & billing validation helper for ERP workflows.",
-                      },
-                    ].map((rec) => (
-                      <div key={rec.name} className="p-3 rounded-xl bg-black/40 border border-white/10 space-y-1.5">
-                        <div className="text-xs font-bold text-white">{rec.name}</div>
-                        <div className="text-[10px] font-mono text-cyan-300">{rec.target}</div>
-                        <p className="text-[11px] text-slate-400">{rec.desc}</p>
-                        <button
-                          onClick={() => showToast(`Recommended tool "${rec.name}" added to active registry!`)}
-                          className="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-200 text-[10.5px] font-bold"
-                        >
-                          Install Recommended Tool
-                        </button>
-                      </div>
-                    ))}
-                  </div>
-                </div>
                 {/* Header */}
                 <div className="flex flex-wrap items-center justify-between gap-3">
                   <div>
@@ -4496,6 +4678,29 @@ export function MenuControlCenterWindow({
                       <div className="flex items-center justify-between pt-2 border-t border-white/5">
                         <span className="text-[10px] font-mono text-cyan-300 uppercase tracking-wider">{skill.category}</span>
                         <div className="flex items-center gap-1.5">
+                          {skill.id.startsWith("anycraft-") && (
+                            <button
+                              type="button"
+                              onClick={() => {
+                                const next = skill.status !== "active";
+                                setAnyCraftSkillEnabled(skill.id as AnyCraftToolId, next);
+                                setSkillsList((prev) =>
+                                  prev.map((item) =>
+                                    item.id === skill.id
+                                      ? { ...item, status: next ? ("active" as const) : ("standby" as const) }
+                                      : item
+                                  )
+                                );
+                              }}
+                              className={`px-2 py-1 rounded-lg text-[10px] font-bold border transition ${
+                                skill.status === "active"
+                                  ? "bg-emerald-500/20 border-emerald-400/40 text-emerald-200"
+                                  : "bg-white/5 border-white/10 text-slate-400"
+                              }`}
+                            >
+                              {skill.status === "active" ? "ON" : "OFF"}
+                            </button>
+                          )}
                           <button
                             onClick={() => handleOpenEditSkill(skill)}
                             className="p-1.5 rounded-lg bg-white/5 hover:bg-white/15 border border-white/10 text-slate-300 hover:text-white transition"

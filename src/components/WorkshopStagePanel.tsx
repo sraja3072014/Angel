@@ -7,14 +7,10 @@ import {
   RotateCcw,
   X,
   Cpu,
-  Activity,
   HardDrive,
   Gauge,
   CheckCircle2,
   Sparkles,
-  Wind,
-  Volume2,
-  VolumeX,
   Hand,
   Image as ImageIcon,
   ListChecks,
@@ -38,12 +34,29 @@ import {
 } from "../services/workshopBuilder";
 import { handTracker, HandTrackingFrame } from "../services/handTracker";
 import { CloudBrainService } from "../services/cloudBrain";
+import { AnyCraftToolId } from "../services/anycraftStudio";
+
+export interface AnyCraftCanvasState {
+  active: boolean;
+  kind: "flex" | "photo";
+  prompt: string;
+  uploadedDataUrl: string | null;
+  generatedImageUrl: string | null;
+  generating: boolean;
+  colorIntensityLevel: number;
+  savedPath?: string;
+}
 
 interface WorkshopStagePanelProps {
   onClose: () => void;
   onVoiceSpeak?: (text: string) => void;
   activeBuild?: WorkshopBuildState | null;
   onTriggerPrompt?: (prompt: string, imageBase64?: string) => void;
+  anycraftStudio?: AnyCraftCanvasState | null;
+  onAnyCraftRunTool?: (toolId: AnyCraftToolId) => void;
+  onAnyCraftBoostColor?: () => void;
+  onAnyCraftUpload?: (e: React.ChangeEvent<HTMLInputElement>) => void;
+  onAnyCraftClear?: () => void;
 }
 
 const brain = new CloudBrainService();
@@ -53,20 +66,24 @@ export function WorkshopStagePanel({
   onVoiceSpeak,
   activeBuild,
   onTriggerPrompt,
+  anycraftStudio,
+  onAnyCraftRunTool,
+  onAnyCraftBoostColor,
+  onAnyCraftUpload,
+  onAnyCraftClear,
 }: WorkshopStagePanelProps) {
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
   const pipVideoRef = useRef<HTMLDivElement | null>(null);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const studioUploadRef = useRef<HTMLInputElement | null>(null);
+  const [splitPercent, setSplitPercent] = useState<number>(50);
 
   // Stage & Display State
   const [selectedShowpiece, setSelectedShowpiece] = useState<"jet_engine" | "gaming_pc" | "custom">("jet_engine");
   const [isExploded, setIsExploded] = useState<boolean>(false);
   const [isThermalMode, setIsThermalMode] = useState<boolean>(false);
-  const [isAirflowActive, setIsAirflowActive] = useState<boolean>(true);
-  const [isSynthMuted, setIsSynthMuted] = useState<boolean>(false);
   const [isHandTracking, setIsHandTracking] = useState<boolean>(false);
   const [handGestures, setHandGestures] = useState<string[]>([]);
-  const [throttleVal, setThrottleVal] = useState<number>(0.25);
   const [showChecklist, setShowChecklist] = useState<boolean>(true);
   const [showSavedBuilds, setShowSavedBuilds] = useState<boolean>(false);
   const [savedBuilds, setSavedBuilds] = useState<WorkshopBuildState[]>([]);
@@ -122,15 +139,6 @@ export function WorkshopStagePanel({
     setSavedBuilds(getSavedWorkshopBuilds());
   }, []);
 
-  // Switch showpiece
-  const handleSelectShowpiece = (id: "jet_engine" | "gaming_pc") => {
-    setSelectedShowpiece(id);
-    setIsExploded(false);
-    setIsThermalMode(false);
-    setActivePartHover(null);
-    sendToIframe({ type: "LOAD_SHOWPIECE", showpiece: id });
-  };
-
   // Explode toggle
   const handleToggleExplode = () => {
     const next = !isExploded;
@@ -151,29 +159,6 @@ export function WorkshopStagePanel({
     if (onVoiceSpeak) {
       onVoiceSpeak(next ? "Engaging thermal telemetry heat map." : "Returning to standard mechanical materials.");
     }
-  };
-
-  // Airflow toggle
-  const handleToggleAirflow = () => {
-    const next = !isAirflowActive;
-    setIsAirflowActive(next);
-    sendToIframe({ type: "SET_AIRFLOW", enabled: next });
-    if (onVoiceSpeak) {
-      onVoiceSpeak(next ? "Activating aerodynamic airflow particle simulation." : "Airflow simulation paused.");
-    }
-  };
-
-  // Audio Synth mute toggle
-  const handleToggleSynthMute = () => {
-    const next = !isSynthMuted;
-    setIsSynthMuted(next);
-    sendToIframe({ type: "SET_SYNTH_MUTE", muted: next });
-  };
-
-  // Throttle control
-  const handleSetThrottle = (val: number) => {
-    setThrottleVal(val);
-    sendToIframe({ type: "SET_THROTTLE", value: val });
   };
 
   // Reset Camera
@@ -402,32 +387,8 @@ export function WorkshopStagePanel({
             </div>
           </div>
 
-          {/* Showpiece Switcher Segmented Pills */}
-          <div className="ml-2 sm:ml-4 flex items-center p-0.5 rounded-xl bg-black/50 border border-white/10">
-            <button
-              type="button"
-              onClick={() => handleSelectShowpiece("jet_engine")}
-              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
-                selectedShowpiece === "jet_engine"
-                  ? "bg-cyan-500/30 text-cyan-200 border border-cyan-400/50 shadow-sm"
-                  : "text-slate-400 hover:text-white"
-              }`}
-            >
-              <span>Jet Engine</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSelectShowpiece("gaming_pc")}
-              className={`px-2.5 py-1.5 rounded-lg text-xs font-bold transition flex items-center gap-1.5 ${
-                selectedShowpiece === "gaming_pc"
-                  ? "bg-cyan-500/30 text-cyan-200 border border-cyan-400/50 shadow-sm"
-                  : "text-slate-400 hover:text-white"
-              }`}
-            >
-              <Activity size={13} className={selectedShowpiece === "gaming_pc" ? "text-emerald-400" : ""} />
-              <span>Gaming PC</span>
-            </button>
-            {activeBuild && (
+          {activeBuild && (
+            <div className="ml-2 sm:ml-4 flex items-center p-0.5 rounded-xl bg-black/50 border border-white/10">
               <button
                 type="button"
                 onClick={() => setSelectedShowpiece("custom")}
@@ -440,59 +401,12 @@ export function WorkshopStagePanel({
                 <Sparkles size={13} className="text-amber-400 animate-spin" />
                 <span>AI Build</span>
               </button>
-            )}
-          </div>
+            </div>
+          )}
         </div>
 
         {/* Right Action Controls */}
         <div className="flex items-center gap-2">
-          {/* Quick Throttle Control Pills */}
-          <div className="hidden xl:flex items-center gap-1.5 px-2 py-1 rounded-xl bg-black/40 border border-white/10 text-[10px] font-mono">
-            <Gauge size={12} className="text-cyan-400" />
-            <span className="text-slate-400">THR:</span>
-            {[0.0, 0.25, 0.6, 1.0].map((v) => (
-              <button
-                key={v}
-                type="button"
-                onClick={() => handleSetThrottle(v)}
-                className={`px-1.5 py-0.5 rounded transition ${
-                  Math.abs(throttleVal - v) < 0.05
-                    ? "bg-cyan-500/30 text-cyan-200 border border-cyan-400/40"
-                    : "text-slate-400 hover:text-white"
-                }`}
-              >
-                {v === 0 ? "CUT" : `${Math.round(v * 100)}%`}
-              </button>
-            ))}
-          </div>
-          {/* Airflow Toggle */}
-          <button
-            type="button"
-            onClick={handleToggleAirflow}
-            title={isAirflowActive ? "Pause Airflow Simulation" : "Activate Airflow Simulation"}
-            className={`p-2 rounded-xl border text-xs font-bold flex items-center transition ${
-              isAirflowActive
-                ? "bg-cyan-500/25 border-cyan-400/60 text-cyan-200 shadow-[0_0_12px_rgba(6,182,212,0.25)]"
-                : "bg-white/5 border-white/10 text-slate-400 hover:text-white"
-            }`}
-          >
-            <Wind size={15} />
-          </button>
-
-          {/* Synth Audio Mute Toggle */}
-          <button
-            type="button"
-            onClick={handleToggleSynthMute}
-            title={isSynthMuted ? "Unmute Engine Audio Synthesizer" : "Mute Engine Audio Synthesizer"}
-            className={`p-2 rounded-xl border text-xs font-bold flex items-center transition ${
-              !isSynthMuted
-                ? "bg-cyan-500/25 border-cyan-400/60 text-cyan-200 shadow-[0_0_12px_rgba(6,182,212,0.25)]"
-                : "bg-white/5 border-white/10 text-slate-400 hover:text-white"
-            }`}
-          >
-            {isSynthMuted ? <VolumeX size={15} /> : <Volume2 size={15} />}
-          </button>
-
           {/* MediaPipe Hand Gesture Control Toggle */}
           <button
             type="button"
@@ -719,6 +633,181 @@ export function WorkshopStagePanel({
             title="3D Workshop Studio Stage"
             className="w-full h-full border-none block"
           />
+
+          {/* EMBEDDED ANYCRAFT STUDIO CANVAS + BEFORE/AFTER SLIDER */}
+          {anycraftStudio?.active && (
+            <div className="absolute inset-0 z-10 flex flex-col justify-between p-4 bg-slate-950/85 backdrop-blur-md">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-2">
+                  <Sparkles size={15} className="text-cyan-300" />
+                  <span className="text-xs sm:text-sm font-extrabold text-white">
+                    AnyCraft 3D Studio Canvas —{" "}
+                    {anycraftStudio.kind === "photo" ? "Photo Restorer & Colorizer" : "Flex & Poster Designer"}
+                  </span>
+                  {anycraftStudio.generating && (
+                    <span className="px-2 py-0.5 rounded-full bg-cyan-500/20 border border-cyan-400/40 text-[10px] font-bold text-cyan-200 animate-pulse">
+                      Processing...
+                    </span>
+                  )}
+                </div>
+                <div className="flex items-center gap-2">
+                  {onAnyCraftClear && (
+                    <button
+                      type="button"
+                      onClick={onAnyCraftClear}
+                      className="px-2.5 py-1 rounded-xl bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/35 text-[11px] font-bold text-rose-200 transition cursor-pointer"
+                    >
+                      New / Clear Studio
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={onClose}
+                    className="px-2.5 py-1 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-[11px] font-bold text-cyan-200 transition cursor-pointer"
+                  >
+                    Back to Main Chat
+                  </button>
+                </div>
+              </div>
+
+              {/* Center Interactive Preview / Before-After Split Comparison */}
+              <div className="flex-1 min-h-0 flex flex-col items-center justify-center my-2 relative">
+                {anycraftStudio.uploadedDataUrl && anycraftStudio.generatedImageUrl ? (
+                  <div className="relative w-full max-w-2xl h-full max-h-[380px] rounded-2xl overflow-hidden border border-cyan-400/35 bg-black/50 select-none">
+                    <img
+                      src={anycraftStudio.uploadedDataUrl}
+                      alt="Before"
+                      className="absolute inset-0 w-full h-full object-contain pointer-events-none"
+                    />
+                    <div
+                      className="absolute inset-0 overflow-hidden pointer-events-none"
+                      style={{ clipPath: `inset(0 ${100 - splitPercent}% 0 0)` }}
+                    >
+                      <img
+                        src={anycraftStudio.generatedImageUrl}
+                        alt="After"
+                        className="w-full h-full object-contain"
+                      />
+                    </div>
+                    <div
+                      className="absolute top-0 bottom-0 w-0.5 bg-cyan-300 shadow-[0_0_10px_rgba(34,211,238,0.9)] pointer-events-none"
+                      style={{ left: `${splitPercent}%` }}
+                    />
+                    <span className="absolute top-2 left-2 px-2 py-0.5 rounded bg-black/70 text-[10px] font-bold text-cyan-200">
+                      After (AnyCraft)
+                    </span>
+                    <span className="absolute top-2 right-2 px-2 py-0.5 rounded bg-black/70 text-[10px] font-bold text-slate-300">
+                      Before
+                    </span>
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={splitPercent}
+                      onChange={(e) => setSplitPercent(Number(e.target.value))}
+                      aria-label="Before and After comparison slider"
+                      className="absolute inset-x-4 bottom-3 z-20 accent-cyan-400 cursor-ew-resize"
+                    />
+                  </div>
+                ) : anycraftStudio.generatedImageUrl ? (
+                  <img
+                    src={anycraftStudio.generatedImageUrl}
+                    alt="Studio Output"
+                    className="max-h-[360px] max-w-full rounded-2xl border border-cyan-400/35 object-contain bg-black/40 shadow-2xl"
+                  />
+                ) : anycraftStudio.uploadedDataUrl ? (
+                  <img
+                    src={anycraftStudio.uploadedDataUrl}
+                    alt="Uploaded Photo"
+                    className="max-h-[360px] max-w-full rounded-2xl border border-white/20 object-contain bg-black/40 shadow-xl"
+                  />
+                ) : (
+                  <div className="text-center text-xs text-slate-300 max-w-md space-y-2 p-6 rounded-2xl border border-dashed border-cyan-400/30 bg-black/30">
+                    <Sparkles size={22} className="text-cyan-300 mx-auto" />
+                    <p>{anycraftStudio.prompt}</p>
+                    <p className="text-[11px] text-slate-400">
+                      Upload a photo or click an AnyCraft tool below to generate inside the 3D Stage.
+                    </p>
+                  </div>
+                )}
+                {anycraftStudio.savedPath && (
+                  <div className="mt-1.5 text-[10.5px] font-mono text-emerald-300 truncate max-w-xl">
+                    Saved: {anycraftStudio.savedPath}
+                  </div>
+                )}
+              </div>
+
+              {/* Bottom Quick AnyCraft Tool Pills inside 3D Canvas */}
+              <div className="flex flex-wrap items-center justify-center gap-2 pt-1">
+                {onAnyCraftUpload && (
+                  <>
+                    <input
+                      ref={studioUploadRef}
+                      type="file"
+                      accept="image/*"
+                      className="hidden"
+                      onChange={onAnyCraftUpload}
+                    />
+                    <button
+                      type="button"
+                      onClick={() => studioUploadRef.current?.click()}
+                      className="px-3 py-1.5 rounded-xl bg-white/10 hover:bg-white/20 border border-white/15 text-xs font-bold text-slate-200 transition cursor-pointer"
+                    >
+                      Upload Photo
+                    </button>
+                  </>
+                )}
+                {onAnyCraftRunTool && (
+                  <>
+                    <button
+                      type="button"
+                      disabled={anycraftStudio.generating}
+                      onClick={() => onAnyCraftRunTool("anycraft-colorize")}
+                      className="px-3 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 disabled:opacity-50 border border-cyan-400/45 text-xs font-bold text-cyan-100 transition cursor-pointer"
+                    >
+                      Colorize
+                    </button>
+                    <button
+                      type="button"
+                      disabled={anycraftStudio.generating}
+                      onClick={() => onAnyCraftRunTool("anycraft-upscale")}
+                      className="px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 disabled:opacity-50 border border-emerald-400/45 text-xs font-bold text-emerald-100 transition cursor-pointer"
+                    >
+                      4K Upscale
+                    </button>
+                    <button
+                      type="button"
+                      disabled={anycraftStudio.generating}
+                      onClick={() => onAnyCraftRunTool("anycraft-bg-remove")}
+                      className="px-3 py-1.5 rounded-xl bg-purple-500/20 hover:bg-purple-500/30 disabled:opacity-50 border border-purple-400/45 text-xs font-bold text-purple-100 transition cursor-pointer"
+                    >
+                      Remove BG
+                    </button>
+                  </>
+                )}
+                {onAnyCraftBoostColor && (
+                  <button
+                    type="button"
+                    disabled={anycraftStudio.generating}
+                    onClick={onAnyCraftBoostColor}
+                    className="px-3 py-1.5 rounded-xl bg-amber-500/20 hover:bg-amber-500/30 disabled:opacity-50 border border-amber-400/45 text-xs font-bold text-amber-100 transition cursor-pointer"
+                  >
+                    Boost Color + (L{anycraftStudio.colorIntensityLevel})
+                  </button>
+                )}
+                {anycraftStudio.generatedImageUrl && (
+                  <a
+                    href={anycraftStudio.generatedImageUrl}
+                    download={`anycraft_studio_${Date.now()}.png`}
+                    className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/25 hover:bg-emerald-500/35 border border-emerald-400/50 text-xs font-bold text-emerald-100 transition"
+                  >
+                    <Download size={13} />
+                    <span>Download PNG</span>
+                  </a>
+                )}
+              </div>
+            </div>
+          )}
 
           {/* Hovered / Clicked Part Detail Pill */}
           {activePartHover && (
