@@ -103,6 +103,7 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
   const vadSilenceTimerRef = useRef<number | null>(null);
   const stopFlushTimerRef = useRef<number | null>(null);
   const watchdogTimerRef = useRef<number | null>(null);
+  const rearmTimerRef = useRef<number | null>(null);
   const manualStopRef = useRef<boolean>(false);
   const finalBufferRef = useRef<string>("");
   const latestTranscriptRef = useRef<string>("");
@@ -284,6 +285,10 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
       if (watchdogTimerRef.current) {
         window.clearTimeout(watchdogTimerRef.current);
         watchdogTimerRef.current = null;
+      }
+      if (rearmTimerRef.current) {
+        window.clearTimeout(rearmTimerRef.current);
+        rearmTimerRef.current = null;
       }
       if (!autoSendIfContinuous) {
         manualStopRef.current = true;
@@ -484,18 +489,14 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
         setLiveTranscript(combined);
       }, 45);
 
-      // 3.8s VAD silence debounce before auto-finalizing so multi-sentence paragraphs aren't cut off mid-thought
+      // Finalize a spoken turn after 2.2 seconds of silence.
       if (vadSilenceTimerRef.current) window.clearTimeout(vadSilenceTimerRef.current);
-      const vadSilenceMs = Math.max(
-        3800,
-        Number(localStorage.getItem("angel_vad_silence_ms") || "3800")
-      );
       if (combined.length >= 2) {
         vadSilenceTimerRef.current = window.setTimeout(() => {
           if (recognitionRef.current === rec) {
             stopDiscussionAndFinalize(true, true);
           }
-        }, Math.min(6000, vadSilenceMs));
+        }, 2200);
       }
     };
 
@@ -598,12 +599,23 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
     continuousMode,
     setContinuousMode,
     rearmAfterTts: () => {
-      if (isMuted || !continuousModeRef.current || isListening || recognitionRef.current) return;
-      window.setTimeout(() => {
-        if (continuousModeRef.current && !recognitionRef.current) {
-          toggleTamilListening();
+      if (!continuousModeRef.current || manualStopRef.current || recognitionRef.current) return;
+      if (rearmTimerRef.current) window.clearTimeout(rearmTimerRef.current);
+
+      const waitForSpeechEnd = () => {
+        if (!continuousModeRef.current || manualStopRef.current || recognitionRef.current) return;
+        if (angelVoice.isCurrentlySpeaking()) {
+          rearmTimerRef.current = window.setTimeout(waitForSpeechEnd, 100);
+          return;
         }
-      }, 400);
+        rearmTimerRef.current = window.setTimeout(() => {
+          rearmTimerRef.current = null;
+          if (!continuousModeRef.current || manualStopRef.current || recognitionRef.current) return;
+          toggleTamilListening();
+        }, 350);
+      };
+
+      waitForSpeechEnd();
     },
     setGoogleLiveEnabled: (enabled: boolean) => {
       setGoogleLiveEnabledState(enabled);

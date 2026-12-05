@@ -275,7 +275,12 @@ pub fn capture_screen_base64() -> Result<String, String> {
 
         if output.status.success() {
             let b64 = String::from_utf8_lossy(&output.stdout).trim().to_string();
-            if !b64.is_empty() {
+            if b64.starts_with("/9j/")
+                && b64.len() % 4 == 0
+                && b64.bytes().all(|byte| {
+                    byte.is_ascii_alphanumeric() || byte == b'+' || byte == b'/' || byte == b'='
+                })
+            {
                 return Ok(b64);
             }
         }

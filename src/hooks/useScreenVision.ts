@@ -1,6 +1,6 @@
 import { useCallback, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { loadAngelConfig } from "../services/cloudBrain";
+import { DEFAULT_GEMINI_MODEL, loadAngelConfig } from "../services/cloudBrain";
 import { handleGraceChurchCommand } from "../services/churchCoPilot";
 import { omniChatCompletion } from "../services/omniRouteClient";
 import { recallRelevantMemories } from "../services/vectorMemory";
@@ -81,7 +81,7 @@ export function useScreenVision() {
       let answerText = "";
 
       if (geminiKey) {
-        const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key=${encodeURIComponent(geminiKey)}`;
+        const url = `https://generativelanguage.googleapis.com/v1beta/models/${DEFAULT_GEMINI_MODEL}:generateContent?key=${encodeURIComponent(geminiKey)}`;
         const res = await fetch(url, {
           method: "POST",
           headers: { "Content-Type": "application/json" },

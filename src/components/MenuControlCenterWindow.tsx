@@ -1,4 +1,4 @@
-import { useEffect, useState, useMemo } from "react";
+import { useEffect, useState, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, emit } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
@@ -74,6 +74,8 @@ import {
   testProviderConnection,
   extractKeysList,
   fetchGeminiLiveModels,
+  DEFAULT_GEMINI_MODEL,
+  isGemini3OrNewerModel,
   CloudStorageConfig,
   loadCloudStorageConfig,
   saveCloudStorageConfig,
@@ -83,6 +85,7 @@ import {
 } from "../services/cloudBrain";
 import { ModelRoutingAuditPanel } from "./ModelRoutingAuditPanel";
 import { AngelProviderCardsPanel } from "./AngelProviderCardsPanel";
+import { SupportContactCard } from "./SupportContactCard";
 import {
   loadMorningYoutubeRoutine,
   MorningYoutubeRoutineConfig,
@@ -91,16 +94,14 @@ import {
 } from "../services/angelYoutubeRoutine";
 import {
   AngelVoiceConfig,
-  angelVoice,
   loadAngelVoiceConfig,
+  previewVoicePersona,
   saveAngelVoiceConfig,
-  previewVoiceGender,
+  VOICE_PERSONAS,
+  VoicePersonaId,
 } from "../services/voiceEngine";
 import {
   GoogleLiveStatus,
-  GEMINI_LIVE_MODELS,
-  getGeminiLiveModel,
-  setGeminiLiveModel,
   isGoogleLiveModeEnabled,
   setGoogleLiveModeEnabled,
   resolveExistingGeminiApiKey,
@@ -403,9 +404,10 @@ export function MenuControlCenterWindow({
   });
   const [selectedModel, setSelectedModel] = useState<string>(() => {
     const saved = localStorage.getItem("angel_primary_model");
-    if (saved && (saved.includes("3.8") || saved === "gemini-3.8-flash" || saved === "gemini-2.5-flash-preview")) {
-      localStorage.setItem("angel_primary_model", "Auto");
-      return "Auto";
+    const cleanSaved = saved?.replace(/^gemini::/i, "").replace(/^(models\/)+/i, "") || "";
+    if (cleanSaved.startsWith("gemini-") && !isGemini3OrNewerModel(cleanSaved)) {
+      localStorage.setItem("angel_primary_model", DEFAULT_GEMINI_MODEL);
+      return DEFAULT_GEMINI_MODEL;
     }
     return saved || "Auto";
   });
@@ -436,9 +438,7 @@ export function MenuControlCenterWindow({
   const [scanningOllama, setScanningOllama] = useState<boolean>(false);
   const [showApiKeys, setShowApiKeys] = useState<boolean>(false);
   const [discoveringGeminiModels, setDiscoveringGeminiModels] = useState<boolean>(false);
-  const [isPrewarmingVoice, setIsPrewarmingVoice] = useState<boolean>(false);
   const [googleLiveEnabled, setGoogleLiveEnabled] = useState<boolean>(() => isGoogleLiveModeEnabled());
-  const [geminiLiveModel, setGeminiLiveModelState] = useState<string>(() => getGeminiLiveModel());
   const [googleLiveStatus, setGoogleLiveStatus] = useState<GoogleLiveStatus>("Fallback / Ready");
 
   useEffect(() => {
@@ -516,21 +516,10 @@ export function MenuControlCenterWindow({
     }
   };
 
-  const handlePrewarmVoiceCache = async () => {
-    setIsPrewarmingVoice(true);
-    try {
-      const gender = voiceConfig.voiceGender || (voiceConfig.voicePersona?.includes("Valluvar") ? "male" : "female");
-      const lang = voiceConfig.languageMode || "auto";
-      const result = await invoke<string>("prewarm_voice_cache", { gender, lang });
-      showToast(`Offline Voice Pack: ${result}`);
-    } catch (err: any) {
-      showToast(`Voice cache prewarm failed: ${err?.message || err}`);
-    } finally {
-      setIsPrewarmingVoice(false);
-    }
-  };
-
   const handleTestProvider = async (provider: AIProviderConfig) => {
+    if (provider.id === "gemini") {
+      handleUpdateProvider(provider.id, { apiKey: provider.apiKey });
+    }
     if (provider.id === "freellmapi") {
       const keys = extractKeysList(provider.apiKey);
       if (keys.length === 0) {
@@ -786,6 +775,60 @@ export function MenuControlCenterWindow({
   const [availableMics, setAvailableMics] = useState<MediaDeviceInfo[]>([]);
   const [isRefreshingMics, setIsRefreshingMics] = useState<boolean>(false);
   const [voiceTestStatus, setVoiceTestStatus] = useState<string>("");
+  const [micTestActive, setMicTestActive] = useState<boolean>(false);
+  const [micTestLevel, setMicTestLevel] = useState<number>(0);
+  const micTestStreamRef = useRef<MediaStream | null>(null);
+  const micTestRafRef = useRef<number>(0);
+
+  const stopMicTest = () => {
+    if (micTestRafRef.current) {
+      cancelAnimationFrame(micTestRafRef.current);
+      micTestRafRef.current = 0;
+    }
+    if (micTestStreamRef.current) {
+      micTestStreamRef.current.getTracks().forEach((t) => t.stop());
+      micTestStreamRef.current = null;
+    }
+    setMicTestActive(false);
+    setMicTestLevel(0);
+  };
+
+  const handleToggleMicTest = async () => {
+    if (micTestActive) {
+      stopMicTest();
+      return;
+    }
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micTestStreamRef.current = stream;
+      const Ctx = window.AudioContext || (window as any).webkitAudioContext;
+      const ctx = new Ctx();
+      const src = ctx.createMediaStreamSource(stream);
+      const analyser = ctx.createAnalyser();
+      analyser.fftSize = 128;
+      src.connect(analyser);
+      const bins = new Uint8Array(analyser.frequencyBinCount);
+      setMicTestActive(true);
+      const tick = () => {
+        if (!micTestStreamRef.current) return;
+        analyser.getByteFrequencyData(bins);
+        const avg = bins.reduce((a, b) => a + b, 0) / Math.max(1, bins.length);
+        setMicTestLevel(Math.min(100, Math.round((avg / 75) * 100)));
+        micTestRafRef.current = requestAnimationFrame(tick);
+      };
+      micTestRafRef.current = requestAnimationFrame(tick);
+      showToast("Microphone test active — speak to see live green meter.");
+    } catch (err: any) {
+      stopMicTest();
+      showToast(`Mic test failed: ${err?.message || String(err)}`);
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      stopMicTest();
+    };
+  }, []);
 
   const refreshMicrophones = async () => {
     setIsRefreshingMics(true);
@@ -825,34 +868,21 @@ export function MenuControlCenterWindow({
     const cfg = loadAngelConfig();
     cfg.preferredMic = voiceConfig.preferredMic;
     saveAngelConfig(cfg);
-    showToast("Voice, language & microphone settings saved!");
+    showToast("Avatar & Unified Voice settings saved!");
   };
 
-  const handleTestVoice = async (lang: "ta" | "en") => {
-    const text =
-      lang === "ta"
-        ? "வணக்கம் ராஜா, நான் ஏஞ்சல் ஏஐ. இப்போது என் தமிழ் குரல் தெளிவாகக் கேட்கிறதா?"
-        : "Hello Raja, Angel AI voice calibration is online.";
-    setVoiceTestStatus(`Synthesizing & Playing ${lang === "ta" ? "Tamil Neural" : "English"} Audio...`);
-    showToast(`Synthesizing ${lang === "ta" ? "Tamil" : "English"} voice...`);
+  const handlePreviewVoice = async () => {
+    setVoiceTestStatus(`Previewing ${voiceConfig.voicePersona}...`);
     try {
-      const targetLang = lang === "ta" ? "ta" : "en-IN";
-      const vol = Math.max(0, Math.min(1, (voiceConfig.volume ?? 85) / 100));
-      const rate = Math.max(0.5, Math.min(2.0, voiceConfig.speed ?? 1.0));
-
-      // Native Windows speaker playback via Rust MediaPlayer
-      await invoke<string>("speak_tamil_native", {
-        text,
-        lang: targetLang,
-        volume: vol,
-        rate,
-      });
-
-      setVoiceTestStatus(`Completed ${lang === "ta" ? "Tamil Neural" : "English"} playback.`);
-      showToast(`Tamil speech played successfully!`);
+      await previewVoicePersona(
+        voiceConfig.voicePersona,
+        () => setVoiceTestStatus(`Speaking (${voiceConfig.voicePersona})...`),
+        () => setVoiceTestStatus("Preview complete."),
+      );
+      showToast("Voice preview played!");
     } catch (err: any) {
-      setVoiceTestStatus(`Test failed: ${err.message || String(err)}`);
-      showToast(`Voice test error: ${err.message || String(err)}`);
+      setVoiceTestStatus(`Preview failed: ${err?.message || String(err)}`);
+      showToast(`Voice preview error: ${err?.message || String(err)}`);
     }
   };
 
@@ -2943,6 +2973,8 @@ export function MenuControlCenterWindow({
                     <span>Support &amp; Diagnostics</span>
                   </div>
 
+                  <SupportContactCard softwareName="Project Angel" version="2.0.0" />
+
                   {/* A-to-Z Project Analysis Report & Customer Support Diagnostics */}
                   <div className="grid grid-cols-1 md:grid-cols-2 gap-3 pt-2 border-t border-white/10">
                     <div className="p-3.5 rounded-xl bg-black/40 border border-white/10 space-y-2">
@@ -2967,7 +2999,7 @@ export function MenuControlCenterWindow({
                         <span>{ui.labels.customerSupport}</span>
                       </div>
                       <p className="text-[11px] text-slate-400">
-                        Angel AI v2.0.0 • Support: support@gracechurch.org • Zero-Python Sovereign Build
+                        Project Angel v2.0.0 • Zero-Python Sovereign Build
                       </p>
                       <button
                         onClick={() => {
@@ -3542,33 +3574,47 @@ export function MenuControlCenterWindow({
 
             {/* 4. AVATAR & VOICE STUDIO TAB */}
             {(activeTab === "avatar_voice" || activeTab === "voice") && (
-              <div className="space-y-6 max-w-3xl">
+              <div className="space-y-5 max-w-3xl">
                 <div>
                   <h2 className="text-lg font-bold text-white flex items-center gap-2">
                     <Mic size={18} className="text-cyan-400" />
-                    <span>AI Voice & Neural Speech Settings</span>
+                    <span>Avatar &amp; Unified Voice</span>
                   </h2>
                   <p className="text-xs text-slate-400 mt-1">
-                    Select preferred audio input device, configure VAD silence auto-send buffering, bilingual Tamil/Tanglish language mode, and neural speech synthesis engine.
+                    Single unified voice pipeline: test your microphone, choose Female or Male, and pick your favorite Angel voice.
                   </p>
                 </div>
 
-                {/* Preferred Mic */}
+                {/* 1. MICROPHONE CHECK */}
                 <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex items-center justify-between gap-2">
                     <div>
-                      <div className="text-xs font-semibold text-white">Preferred Audio Microphone</div>
-                      <div className="text-[11px] text-slate-400">Hardware input device for Speech-to-Text & Voice Activity Detection (VAD)</div>
+                      <div className="text-sm font-bold text-white">1. Microphone Check</div>
+                      <div className="text-[11px] text-slate-400">Select input device and verify live audio level</div>
                     </div>
-                    <button
-                      onClick={refreshMicrophones}
-                      disabled={isRefreshingMics}
-                      className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-slate-300 hover:text-white flex items-center gap-1.5 transition disabled:opacity-50"
-                      title="Enumerate system microphones"
-                    >
-                      <RefreshCw size={13} className={isRefreshingMics ? "animate-spin text-cyan-400" : "text-slate-400"} />
-                      <span>{isRefreshingMics ? "Scanning..." : "Refresh Mics"}</span>
-                    </button>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={refreshMicrophones}
+                        disabled={isRefreshingMics}
+                        className="px-2.5 py-1.5 rounded-lg bg-white/5 hover:bg-white/10 border border-white/10 text-xs text-slate-300 hover:text-white flex items-center gap-1.5 transition disabled:opacity-50"
+                      >
+                        <RefreshCw size={13} className={isRefreshingMics ? "animate-spin text-cyan-400" : "text-slate-400"} />
+                        <span>Refresh</span>
+                      </button>
+                      <button
+                        type="button"
+                        onClick={handleToggleMicTest}
+                        className={`px-3 py-1.5 rounded-lg text-xs font-bold flex items-center gap-1.5 transition ${
+                          micTestActive
+                            ? "bg-rose-500/85 text-white ring-2 ring-rose-400/60 animate-pulse"
+                            : "bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-emerald-200"
+                        }`}
+                      >
+                        <Mic size={13} />
+                        <span>{micTestActive ? "Stop Test" : "Test Mic"}</span>
+                      </button>
+                    </div>
                   </div>
 
                   <select
@@ -3577,358 +3623,43 @@ export function MenuControlCenterWindow({
                     className="w-full px-3 py-2 rounded-lg bg-black/40 border border-white/10 text-xs text-slate-200 focus:outline-none focus:border-cyan-400"
                   >
                     <option value="default">Default System Microphone</option>
-                    {availableMics.length > 0 ? (
-                      availableMics.map((mic, idx) => (
-                        <option key={mic.deviceId || idx} value={mic.deviceId || mic.label}>
-                          {mic.label || `Microphone ${idx + 1}`} {mic.deviceId ? `(${mic.deviceId.slice(0, 8)}...)` : ""}
-                        </option>
-                      ))
-                    ) : (
-                      <>
-                        <option value="realme Buds Wireless 5 ANC">realme Buds Wireless 5 ANC (Bluetooth Active)</option>
-                        <option value="Microphone Array (Realtek Audio)">Microphone Array (Realtek Audio)</option>
-                      </>
-                    )}
-                    {voiceConfig.preferredMic &&
-                      voiceConfig.preferredMic !== "default" &&
-                      !availableMics.some((m) => m.deviceId === voiceConfig.preferredMic || m.label === voiceConfig.preferredMic) &&
-                      voiceConfig.preferredMic !== "realme Buds Wireless 5 ANC" &&
-                      voiceConfig.preferredMic !== "Microphone Array (Realtek Audio)" && (
-                        <option value={voiceConfig.preferredMic}>{voiceConfig.preferredMic} (Saved)</option>
-                      )}
+                    {availableMics.map((mic, idx) => (
+                      <option key={mic.deviceId || idx} value={mic.deviceId || mic.label}>
+                        {mic.label || `Microphone ${idx + 1}`}
+                      </option>
+                    ))}
                   </select>
+
+                  {/* Live Green Audio Meter Bar */}
+                  <div className="w-full h-2.5 rounded-full bg-slate-800/90 overflow-hidden border border-white/10">
+                    <div
+                      className="h-full bg-emerald-400 transition-all duration-75"
+                      style={{ width: `${micTestActive ? Math.max(6, micTestLevel) : 0}%` }}
+                    />
+                  </div>
                 </div>
 
-                {/* VAD Silence Timeout Slider */}
+                {/* 2. VOICE GENDER SELECTION (2 BUTTONS ONLY) */}
                 <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-3">
-                  <div className="flex justify-between items-center text-xs">
-                    <div>
-                      <span className="font-semibold text-white">VAD Silence Auto-Send Timeout: </span>
-                      <span className="font-mono text-cyan-400 font-bold">{voiceConfig.vadTimeout} ms</span>
-                    </div>
-                    <span className="text-[11px] text-slate-400">Range: 800ms - 2500ms (Default: 1400ms)</span>
-                  </div>
-                  <input
-                    type="range"
-                    min="800"
-                    max="2500"
-                    step="50"
-                    value={voiceConfig.vadTimeout}
-                    onChange={(e) =>
-                      setVoiceConfig((prev) => ({ ...prev, vadTimeout: parseInt(e.target.value, 10) }))
-                    }
-                    className="w-full accent-cyan-400 bg-slate-800 h-1.5 rounded-lg cursor-pointer"
-                  />
-                  <div className="p-3 rounded-lg bg-black/30 border border-white/5 space-y-1.5 text-[11px] text-slate-300">
-                    <p className="flex items-center gap-1.5 text-cyan-300 font-medium">
-                      <Clock size={12} />
-                      <span>VAD phrase buffering auto-commits voice after {voiceConfig.vadTimeout}ms of natural silence.</span>
-                    </p>
-                    <p className="text-slate-400 flex items-center gap-1.5">
-                      <Zap size={12} className="text-amber-400 shrink-0" />
-                      <span>
-                        <strong className="text-slate-200">Fast Interrupt Keywords:</strong> Saying "stop", "wait", "நிறுத்து", "போதும்", "அமைதி", or "pause" bypasses the buffer and interrupts AI speech immediately.
-                      </span>
-                    </p>
-                  </div>
-                </div>
-
-                {/* Voice Language Mode Selector */}
-                <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-3">
-                  <div>
-                    <div className="text-xs font-semibold text-white flex items-center gap-2">
-                      <Languages size={15} className="text-cyan-400" />
-                      <span>Voice Language Mode</span>
-                    </div>
-                    <div className="text-[11px] text-slate-400 mt-0.5">
-                      Select primary dialect or let Angel AI auto-detect Tamil, English, and Tanglish bilingually
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => setVoiceConfig((prev) => ({ ...prev, languageMode: "auto" }))}
-                      className={`p-3 rounded-xl border text-left transition flex flex-col justify-between ${
-                        voiceConfig.languageMode === "auto"
-                          ? "bg-cyan-500/20 border-cyan-400/80 text-cyan-100 shadow-sm shadow-cyan-500/20"
-                          : "bg-black/20 border-white/10 text-slate-300 hover:border-white/20"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between w-full mb-1">
-                        <span className="text-xs font-bold">Auto Detect (Bilingual)</span>
-                        <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-cyan-500/30 text-cyan-300">Default</span>
-                      </div>
-                      <p className="text-[10px] text-slate-400 leading-relaxed">
-                        Tamil + English + Tanglish. Automatically adapts voice and STT based on spoken words.
-                      </p>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setVoiceConfig((prev) => ({ ...prev, languageMode: "ta-IN" }))}
-                      className={`p-3 rounded-xl border text-left transition flex flex-col justify-between ${
-                        voiceConfig.languageMode === "ta-IN"
-                          ? "bg-cyan-500/20 border-cyan-400/80 text-cyan-100 shadow-sm shadow-cyan-500/20"
-                          : "bg-black/20 border-white/10 text-slate-300 hover:border-white/20"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between w-full mb-1">
-                        <span className="text-xs font-bold">Tamil (தமிழ்)</span>
-                        <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-emerald-500/20 text-emerald-300">ta-IN</span>
-                      </div>
-                      <p className="text-[10px] text-slate-400 leading-relaxed">
-                        Strict Tamil neural speech synthesis and recognition (Pallavi Neural).
-                      </p>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setVoiceConfig((prev) => ({ ...prev, languageMode: "en-IN" }))}
-                      className={`p-3 rounded-xl border text-left transition flex flex-col justify-between ${
-                        voiceConfig.languageMode === "en-IN"
-                          ? "bg-cyan-500/20 border-cyan-400/80 text-cyan-100 shadow-sm shadow-cyan-500/20"
-                          : "bg-black/20 border-white/10 text-slate-300 hover:border-white/20"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between w-full mb-1">
-                        <span className="text-xs font-bold">English (India / UK)</span>
-                        <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-indigo-500/20 text-indigo-300">en-IN</span>
-                      </div>
-                      <p className="text-[10px] text-slate-400 leading-relaxed">
-                        Natural Indian & British English neural speech synthesis and recognition (Neerja Neural).
-                      </p>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Speech & Voice Engine Selector */}
-                <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-3">
-                  <div>
-                    <div className="text-xs font-semibold text-white">Speech & Voice Engine</div>
-                    <div className="text-[11px] text-slate-400 mt-0.5">Choose speech generation backend for AI vocal responses</div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() => setVoiceConfig((prev) => ({ ...prev, ttsEngine: "edge" }))}
-                      className={`p-3 rounded-xl border text-left transition ${
-                        voiceConfig.ttsEngine === "edge"
-                          ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 shadow-sm shadow-cyan-500/20"
-                          : "bg-black/20 border-white/10 text-slate-300 hover:border-white/20"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold">Edge Neural TTS</span>
-                        <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-cyan-500/30 text-cyan-300">Recommended</span>
-                      </div>
-                      <div className="text-[10px] text-slate-400 mt-1">
-                        ta-IN-PallaviNeural & en-IN-NeerjaNeural high-fidelity cloud neural speech.
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setVoiceConfig((prev) => ({ ...prev, ttsEngine: "multimodal" }))}
-                      className={`p-3 rounded-xl border text-left transition ${
-                        voiceConfig.ttsEngine === "multimodal"
-                          ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 shadow-sm shadow-cyan-500/20"
-                          : "bg-black/20 border-white/10 text-slate-300 hover:border-white/20"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold">Gemini / Whisper Multimodal</span>
-                        <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-purple-500/20 text-purple-300">AI Direct</span>
-                      </div>
-                      <div className="text-[10px] text-slate-400 mt-1">
-                        AI direct audio comprehension & natural multimodal audio synthesis.
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setVoiceConfig((prev) => ({ ...prev, ttsEngine: "webspeech" }))}
-                      className={`p-3 rounded-xl border text-left transition ${
-                        voiceConfig.ttsEngine === "webspeech"
-                          ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 shadow-sm shadow-cyan-500/20"
-                          : "bg-black/20 border-white/10 text-slate-300 hover:border-white/20"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold">Web Speech API</span>
-                        <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-blue-500/20 text-blue-300">Browser</span>
-                      </div>
-                      <div className="text-[10px] text-slate-400 mt-1">
-                        Zero-latency in-browser SpeechSynthesis with native OS Tamil & English voices.
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => setVoiceConfig((prev) => ({ ...prev, ttsEngine: "piper_sapi" }))}
-                      className={`p-3 rounded-xl border text-left transition ${
-                        voiceConfig.ttsEngine === "piper_sapi"
-                          ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 shadow-sm shadow-cyan-500/20"
-                          : "bg-black/20 border-white/10 text-slate-300 hover:border-white/20"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold">Piper / Windows SAPI</span>
-                        <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-emerald-500/20 text-emerald-300">100% Offline</span>
-                      </div>
-                      <div className="text-[10px] text-slate-400 mt-1">
-                        Fully offline local ONNX Piper neural speech with zero internet requirement.
-                      </div>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = !googleLiveEnabled;
-                        setGoogleLiveEnabled(next);
-                        setGoogleLiveModeEnabled(next);
-                        showToast(next ? "Google Live API Real-Time Voice Enabled" : "Google Live API Paused");
-                      }}
-                      className={`p-3 rounded-xl border text-left transition sm:col-span-2 ${
-                        googleLiveEnabled
-                          ? "bg-emerald-500/15 border-emerald-400/60 text-emerald-100 shadow-sm"
-                          : "bg-black/20 border-white/10 text-slate-300 hover:border-white/20"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between">
-                        <span className="text-xs font-bold">Google Live API (Real-Time Tamil Voice + Barge-in)</span>
-                        <span className="px-2 py-0.5 rounded text-[9px] font-mono font-bold bg-cyan-500/20 text-cyan-200">
-                          {googleLiveStatus}
-                        </span>
-                      </div>
-                      <div className="text-[10px] text-slate-400 mt-1">
-                        Streams 16kHz/24kHz Gemini Live audio using your existing AI Brain Gemini key ({resolveExistingGeminiApiKey() ? "Key Active" : "Needs Gemini Key"}).
-                      </div>
-                    </button>
-                  </div>
-                </div>
-
-                {/* Dedicated Gemini Live Voice & Voice Gender Section */}
-                <div className="p-4 rounded-xl bg-white/5 border border-cyan-400/25 space-y-3">
-                  <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
-                    <div>
-                      <div className="text-xs font-semibold text-white flex items-center gap-2">
-                        <Radio size={15} className="text-emerald-400" />
-                        <span>Gemini Live Voice &amp; Voice Gender</span>
-                        <span className="px-2 py-0.5 rounded text-[9px] font-mono font-bold bg-cyan-500/20 text-cyan-200">
-                          {googleLiveStatus}
-                        </span>
-                      </div>
-                      <div className="text-[11px] text-slate-400 mt-0.5">
-                        Configure Gemini Live real-time Tamil audio ({resolveExistingGeminiApiKey() ? "Key Active" : "Needs Gemini Key"}) &amp; choose Male/Female voice persona
-                      </div>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        const next = !googleLiveEnabled;
-                        setGoogleLiveEnabled(next);
-                        setGoogleLiveModeEnabled(next);
-                        showToast(next ? "Gemini Live Voice Enabled" : "Gemini Live Voice Paused");
-                      }}
-                      className={`px-3 py-1.5 rounded-xl text-xs font-bold border transition shrink-0 ${
-                        googleLiveEnabled
-                          ? "bg-emerald-500/20 border-emerald-400 text-emerald-200"
-                          : "bg-black/40 border-white/15 text-slate-300"
-                      }`}
-                    >
-                      {googleLiveEnabled ? "Gemini Live: ON" : "Gemini Live: OFF"}
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                    <div>
-                      <label className="text-[11px] text-slate-400 block mb-1">Gemini Live Model</label>
-                      <select
-                        value={geminiLiveModel}
-                        onChange={(e) => {
-                          const val = e.target.value;
-                          setGeminiLiveModelState(val);
-                          setGeminiLiveModel(val);
-                          showToast(`Gemini Live Model -> ${val}`);
-                        }}
-                        className="w-full px-3 py-2 rounded-xl bg-black/50 border border-white/15 text-xs text-white focus:outline-none focus:border-cyan-400"
-                      >
-                        {GEMINI_LIVE_MODELS.map((m) => (
-                          <option key={m.id} value={m.id} className="bg-slate-950 text-white">
-                            {m.label}
-                          </option>
-                        ))}
-                      </select>
-                    </div>
-
-                    <div className="flex items-end gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setVoiceConfig((prev) => ({
-                            ...prev,
-                            voiceGender: "female",
-                            voicePersona: "ta-IN-PallaviNeural",
-                          }));
-                          previewVoiceGender("female").catch(() => {});
-                        }}
-                        className="flex-1 py-2 px-3 rounded-xl bg-pink-500/15 hover:bg-pink-500/25 border border-pink-400/40 text-pink-200 text-xs font-bold flex items-center justify-center gap-1.5 transition"
-                      >
-                        <Play size={13} />
-                        <span>Test Female Voice</span>
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setVoiceConfig((prev) => ({
-                            ...prev,
-                            voiceGender: "male",
-                            voicePersona: "ta-IN-ValluvarNeural",
-                          }));
-                          previewVoiceGender("male").catch(() => {});
-                        }}
-                        className="flex-1 py-2 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-xs font-bold flex items-center justify-center gap-1.5 transition"
-                      >
-                        <Play size={13} />
-                        <span>Test Male Voice</span>
-                      </button>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5 pt-1">
+                  <div className="text-sm font-bold text-white">2. Voice Gender</div>
+                  <div className="grid grid-cols-2 gap-3">
                     <button
                       type="button"
                       onClick={() =>
                         setVoiceConfig((prev) => ({
                           ...prev,
                           voiceGender: "female",
-                          voicePersona: "ta-IN-PallaviNeural",
+                          voicePersona: "Aoede",
                         }))
                       }
-                      className={`p-3 rounded-xl border text-left transition flex items-center justify-between ${
+                      className={`py-2.5 px-4 rounded-xl border text-xs font-bold transition ${
                         (voiceConfig.voiceGender || "female") === "female"
-                          ? "bg-cyan-500/20 border-cyan-400/80 text-cyan-100 shadow-sm shadow-cyan-500/20"
-                          : "bg-black/20 border-white/10 text-slate-300 hover:border-white/20"
+                          ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 shadow-sm shadow-cyan-500/20"
+                          : "bg-black/30 border-white/10 text-slate-300 hover:bg-white/10"
                       }`}
                     >
-                      <div>
-                        <div className="text-xs font-bold flex items-center gap-2">
-                          <span>Female Voice</span>
-                          <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-pink-500/20 text-pink-300">
-                            Pallavi / Neerja
-                          </span>
-                        </div>
-                        <p className="text-[10px] text-slate-400 mt-0.5">
-                          Natural female speech (Tamil &amp; Indian English) with safe Web Speech fallback
-                        </p>
-                      </div>
-                      {(voiceConfig.voiceGender || "female") === "female" && (
-                        <Check size={16} className="text-cyan-400 shrink-0 ml-2" />
-                      )}
+                      Female (Default)
                     </button>
-
                     <button
                       type="button"
                       onClick={() =>
@@ -3938,389 +3669,89 @@ export function MenuControlCenterWindow({
                           voicePersona: "ta-IN-ValluvarNeural",
                         }))
                       }
-                      className={`p-3 rounded-xl border text-left transition flex items-center justify-between ${
+                      className={`py-2.5 px-4 rounded-xl border text-xs font-bold transition ${
                         voiceConfig.voiceGender === "male"
-                          ? "bg-cyan-500/20 border-cyan-400/80 text-cyan-100 shadow-sm shadow-cyan-500/20"
-                          : "bg-black/20 border-white/10 text-slate-300 hover:border-white/20"
+                          ? "bg-cyan-500/20 border-cyan-400 text-cyan-200 shadow-sm shadow-cyan-500/20"
+                          : "bg-black/30 border-white/10 text-slate-300 hover:bg-white/10"
                       }`}
                     >
-                      <div>
-                        <div className="text-xs font-bold flex items-center gap-2">
-                          <span>Male Voice</span>
-                          <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-emerald-500/20 text-emerald-300">
-                            Valluvar / Prabhat
-                          </span>
-                        </div>
-                        <p className="text-[10px] text-slate-400 mt-0.5">
-                          Deep &amp; clear male speech (Tamil &amp; Indian English) with safe Web Speech fallback
-                        </p>
-                      </div>
-                      {voiceConfig.voiceGender === "male" && (
-                        <Check size={16} className="text-cyan-400 shrink-0 ml-2" />
-                      )}
-                    </button>
-                  </div>
-
-                  <div className="flex items-center justify-between pt-2 border-t border-white/10">
-                    <span className="text-[11px] text-slate-400">
-                      Offline Voice Pack Cache (%APPDATA%\AngelAI\voice_cache)
-                    </span>
-                    <button
-                      type="button"
-                      onClick={handlePrewarmVoiceCache}
-                      disabled={isPrewarmingVoice}
-                      className="px-3 py-1.5 rounded-xl bg-gradient-to-r from-cyan-500/20 to-teal-500/20 hover:from-cyan-500/30 hover:to-teal-500/30 border border-cyan-400/40 text-cyan-200 text-[11px] font-bold flex items-center gap-1.5 transition disabled:opacity-50 shrink-0"
-                    >
-                      <DownloadCloud size={13} className={isPrewarmingVoice ? "animate-bounce text-cyan-400" : "text-cyan-400"} />
-                      <span>{isPrewarmingVoice ? "Prewarming Cache..." : "Prewarm Offline Voice Cache"}</span>
+                      Male
                     </button>
                   </div>
                 </div>
 
-                {/* Neural Voice Persona Selector */}
+                {/* 3. VOICE MODELS (4 FEMALE / 4 MALE) */}
                 <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-3">
-                  <div>
-                    <div className="text-xs font-semibold text-white flex items-center gap-2">
-                      <Sparkles size={15} className="text-cyan-400" />
-                      <span>Neural Voice Persona</span>
-                    </div>
-                    <div className="text-[11px] text-slate-400 mt-0.5">
-                      Select high-fidelity neural voice identity for conversational replies
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2.5">
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setVoiceConfig((prev) => ({ ...prev, voicePersona: "ta-IN-PallaviNeural" }))
-                      }
-                      className={`p-3 rounded-xl border text-left transition flex flex-col justify-between ${
-                        voiceConfig.voicePersona === "ta-IN-PallaviNeural" || !voiceConfig.voicePersona
-                          ? "bg-cyan-500/20 border-cyan-400/80 text-cyan-100 shadow-sm shadow-cyan-500/20"
-                          : "bg-black/20 border-white/10 text-slate-300 hover:border-white/20"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between w-full mb-1">
-                        <span className="text-xs font-bold">Pallavi</span>
-                        <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-cyan-500/30 text-cyan-300">
-                          Tamil Female
-                        </span>
-                      </div>
-                      <p className="text-[10px] text-slate-400 leading-relaxed">
-                        Natural & Clear. Fluent native Tamil articulation with expressive intonation.
-                      </p>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setVoiceConfig((prev) => ({ ...prev, voicePersona: "ta-IN-ValluvarNeural" }))
-                      }
-                      className={`p-3 rounded-xl border text-left transition flex flex-col justify-between ${
-                        voiceConfig.voicePersona === "ta-IN-ValluvarNeural"
-                          ? "bg-cyan-500/20 border-cyan-400/80 text-cyan-100 shadow-sm shadow-cyan-500/20"
-                          : "bg-black/20 border-white/10 text-slate-300 hover:border-white/20"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between w-full mb-1">
-                        <span className="text-xs font-bold">Valluvar</span>
-                        <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-emerald-500/20 text-emerald-300">
-                          Tamil Male
-                        </span>
-                      </div>
-                      <p className="text-[10px] text-slate-400 leading-relaxed">
-                        Deep & Authoritative. Classical Tamil male neural voice with balanced pacing.
-                      </p>
-                    </button>
-
-                    <button
-                      type="button"
-                      onClick={() =>
-                        setVoiceConfig((prev) => ({ ...prev, voicePersona: "en-IN-NeerjaNeural" }))
-                      }
-                      className={`p-3 rounded-xl border text-left transition flex flex-col justify-between ${
-                        voiceConfig.voicePersona === "en-IN-NeerjaNeural"
-                          ? "bg-cyan-500/20 border-cyan-400/80 text-cyan-100 shadow-sm shadow-cyan-500/20"
-                          : "bg-black/20 border-white/10 text-slate-300 hover:border-white/20"
-                      }`}
-                    >
-                      <div className="flex items-center justify-between w-full mb-1">
-                        <span className="text-xs font-bold">Neerja</span>
-                        <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-indigo-500/20 text-indigo-300">
-                          Indian English
-                        </span>
-                      </div>
-                      <p className="text-[10px] text-slate-400 leading-relaxed">
-                        Indian English & Tanglish. Seamlessly articulates mixed code-switched dialogues.
-                      </p>
-                    </button>
-                  </div>
-                </div>
-
-                {/* 3 Voice Range Sliders (Real-Time Adjustable) */}
-                <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-4">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <div className="text-xs font-semibold text-white flex items-center gap-2">
-                        <Sliders size={15} className="text-cyan-400" />
-                        <span>Voice Output Tuning (Volume, Speed & Pitch)</span>
-                      </div>
-                      <div className="text-[11px] text-slate-400 mt-0.5">
-                        Fine-tune synthesis parameters in real-time
-                      </div>
-                    </div>
-                  </div>
-
-                  <div className="space-y-4 pt-1">
-                    {/* Slider 1: Voice Volume */}
-                    <div className="space-y-1.5">
-                      <div className="flex justify-between items-center text-xs">
-                        <span className="text-slate-300 font-medium">Voice Volume</span>
-                        <span className="font-mono text-cyan-400 font-bold">
-                          {voiceConfig.volume ?? 85}%
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min="0"
-                        max="100"
-                        step="1"
-                        value={voiceConfig.volume ?? 85}
-                        onChange={(e) =>
-                          setVoiceConfig((prev) => ({
-                            ...prev,
-                            volume: parseInt(e.target.value, 10),
-                          }))
-                        }
-                        className="w-full accent-cyan-400 bg-slate-800 h-1.5 rounded-lg cursor-pointer"
-                      />
-                      <div className="flex justify-between text-[10px] text-slate-500">
-                        <span>Mute (0%)</span>
-                        <span>Standard (85%)</span>
-                        <span>Maximum (100%)</span>
-                      </div>
-                    </div>
-
-                    {/* Slider 2: Speech Speed / Rate */}
-                    <div className="space-y-1.5">
-                      <div className="flex justify-between items-center text-xs">
-                        <span className="text-slate-300 font-medium">Speech Speed / Rate</span>
-                        <span className="font-mono text-cyan-400 font-bold">
-                          {(voiceConfig.speed ?? 1.0).toFixed(2)}x
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min="0.5"
-                        max="2.0"
-                        step="0.05"
-                        value={voiceConfig.speed ?? 1.0}
-                        onChange={(e) =>
-                          setVoiceConfig((prev) => ({
-                            ...prev,
-                            speed: parseFloat(e.target.value),
-                          }))
-                        }
-                        className="w-full accent-cyan-400 bg-slate-800 h-1.5 rounded-lg cursor-pointer"
-                      />
-                      <div className="flex justify-between text-[10px] text-slate-500">
-                        <span>Slow (0.5x)</span>
-                        <span>Normal (1.0x)</span>
-                        <span>Fast (2.0x)</span>
-                      </div>
-                    </div>
-
-                    {/* Slider 3: Voice Pitch / Tone */}
-                    <div className="space-y-1.5">
-                      <div className="flex justify-between items-center text-xs">
-                        <span className="text-slate-300 font-medium">Voice Pitch / Tone</span>
-                        <span className="font-mono text-cyan-400 font-bold">
-                          {(voiceConfig.pitch ?? 0) > 0 ? `+${voiceConfig.pitch}Hz` : `${voiceConfig.pitch ?? 0}Hz`}
-                        </span>
-                      </div>
-                      <input
-                        type="range"
-                        min="-20"
-                        max="20"
-                        step="1"
-                        value={voiceConfig.pitch ?? 0}
-                        onChange={(e) =>
-                          setVoiceConfig((prev) => ({
-                            ...prev,
-                            pitch: parseInt(e.target.value, 10),
-                          }))
-                        }
-                        className="w-full accent-cyan-400 bg-slate-800 h-1.5 rounded-lg cursor-pointer"
-                      />
-                      <div className="flex justify-between text-[10px] text-slate-500">
-                        <span>Deep (-20Hz)</span>
-                        <span>Natural (0Hz)</span>
-                        <span>Bright (+20Hz)</span>
-                      </div>
-                    </div>
-                  </div>
-                </div>
-
-                {/* Custom Cloned Voice Reference & Cloud Voice Clone */}
-                <div className="p-4 rounded-xl bg-white/5 border border-cyan-400/25 space-y-3">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div>
-                      <div className="text-xs font-semibold text-white flex items-center gap-2">
-                        <Mic size={15} className="text-cyan-400" />
-                        <span>Custom Cloned Voice Reference &amp; Cloud Voice Clone</span>
-                      </div>
-                      <div className="text-[11px] text-slate-400 mt-0.5">
-                        Reference sample: <span className="font-mono text-cyan-300">{localStorage.getItem("angel_voice_ref_name") || voiceConfig.voiceRefName || "angel_voice_ref.wav"}</span>
-                      </div>
-                    </div>
-                    <div className="flex items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          const refSrc = localStorage.getItem("angel_voice_ref") || "/assets/Voice/angel_voice_ref.wav";
-                          const audio = new Audio(refSrc);
-                          audio.play().catch(() => showToast("Unable to play reference audio sample."));
-                          showToast("Playing Angel Voice Reference Sample...");
-                        }}
-                        className="px-2.5 py-1.5 rounded-lg bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-[11px] font-bold text-cyan-200 flex items-center gap-1.5"
-                      >
-                        <Volume2 size={13} />
-                        <span>Preview Reference</span>
-                      </button>
-                      <label className="px-2.5 py-1.5 rounded-lg bg-purple-500/20 hover:bg-purple-500/30 border border-purple-400/40 text-[11px] font-bold text-purple-200 cursor-pointer">
-                        <span>Upload .wav / .mp3</span>
-                        <input
-                          type="file"
-                          accept="audio/*"
-                          className="hidden"
-                          onChange={(e) => {
-                            const file = e.target.files?.[0];
-                            if (!file) return;
-                            const reader = new FileReader();
-                            reader.onload = () => {
-                              try {
-                                localStorage.setItem("angel_voice_ref", String(reader.result || ""));
-                                localStorage.setItem("angel_voice_ref_name", file.name);
-                                setVoiceConfig((prev) => ({ ...prev, voiceRefName: file.name }));
-                                showToast(`Saved Voice Reference: ${file.name}`);
-                              } catch {
-                                showToast("Audio sample too large for localStorage; place angel_voice_ref.wav in public/assets/Voice/");
-                              }
-                            };
-                            reader.readAsDataURL(file);
-                          }}
-                        />
-                      </label>
-                    </div>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-1">
-                    <div>
-                      <label className="text-[11px] font-semibold text-slate-300 block mb-1">Cloud Voice Clone Provider</label>
-                      <select
-                        value={voiceConfig.voiceCloneProvider || "none"}
-                        onChange={(e) =>
-                          setVoiceConfig((prev) => ({ ...prev, voiceCloneProvider: e.target.value as any }))
-                        }
-                        className="w-full px-3 py-2 rounded-lg bg-black/40 border border-white/10 text-xs text-slate-200 focus:outline-none focus:border-cyan-400"
-                      >
-                        <option value="none">Disabled (Sub-50ms Native Fallback)</option>
-                        <option value="elevenlabs">ElevenLabs Voice Clone</option>
-                        <option value="fish_audio">Fish Audio Reference Clone</option>
-                        <option value="cartesia">Cartesia Sonic Clone</option>
-                        <option value="sarvam">Sarvam AI Tamil/Indian Voice</option>
-                      </select>
-                    </div>
-                    <div>
-                      <label className="text-[11px] font-semibold text-slate-300 block mb-1">Voice Clone ID / Speaker ID</label>
-                      <input
-                        type="text"
-                        value={voiceConfig.voiceCloneId || ""}
-                        onChange={(e) => setVoiceConfig((prev) => ({ ...prev, voiceCloneId: e.target.value }))}
-                        placeholder="e.g. 21m00Tcm4TlvDq8ikWAM or meera"
-                        className="w-full px-3 py-2 rounded-lg bg-black/40 border border-white/10 text-xs font-mono text-slate-200 focus:outline-none focus:border-cyan-400"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-[11px] font-semibold text-slate-300 block mb-1">Voice Clone API Key</label>
-                      <input
-                        type="password"
-                        value={voiceConfig.voiceCloneApiKey || ""}
-                        onChange={(e) => setVoiceConfig((prev) => ({ ...prev, voiceCloneApiKey: e.target.value }))}
-                        placeholder="Paste provider API key (falls back offline if blank)"
-                        className="w-full px-3 py-2 rounded-lg bg-black/40 border border-white/10 text-xs font-mono text-slate-200 focus:outline-none focus:border-cyan-400"
-                      />
-                    </div>
-                    <div>
-                      <label className="text-[11px] font-semibold text-slate-300 block mb-1">Custom Endpoint (Optional)</label>
-                      <input
-                        type="text"
-                        value={voiceConfig.voiceCloneEndpoint || ""}
-                        onChange={(e) => setVoiceConfig((prev) => ({ ...prev, voiceCloneEndpoint: e.target.value }))}
-                        placeholder="Default provider REST endpoint"
-                        className="w-full px-3 py-2 rounded-lg bg-black/40 border border-white/10 text-xs font-mono text-slate-200 focus:outline-none focus:border-cyan-400"
-                      />
-                    </div>
-                  </div>
-                </div>
-
-                {/* Voice Test Buttons & Status */}
-                <div className="p-4 rounded-xl bg-white/5 border border-white/10 space-y-3">
-                  <div className="flex items-center justify-between">
-                    <div>
-                      <div className="text-xs font-semibold text-white">Live Voice Test & Synthesis Verification</div>
-                      <div className="text-[11px] text-slate-400">Preview spoken Tamil and English voice outputs before saving</div>
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="text-sm font-bold text-white">
+                      3. Voice Persona ({(voiceConfig.voiceGender || "female") === "female" ? "Female" : "Male"})
                     </div>
                     {voiceTestStatus && (
-                      <span className="text-[11px] px-2.5 py-1 rounded-full bg-cyan-500/10 border border-cyan-400/30 text-cyan-300 animate-pulse">
+                      <span className="text-[11px] px-2.5 py-0.5 rounded-full bg-cyan-500/10 border border-cyan-400/30 text-cyan-300">
                         {voiceTestStatus}
                       </span>
                     )}
                   </div>
-                  <div className="flex flex-wrap gap-2.5">
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-2.5">
+                    {((voiceConfig.voiceGender || "female") === "female"
+                      ? [
+                          { id: "Aoede", title: "Angel (Aoede — Warm & Natural)", badge: "Default" },
+                          { id: "ta-IN-PallaviNeural", title: "Pallavi (Tamil Clear & Soft)", badge: "Tamil" },
+                          { id: "Kore", title: "Kore (Bright & Expressive)", badge: "Neural" },
+                          { id: "en-IN-NeerjaNeural", title: "Neerja (Indian English & Tanglish)", badge: "Tanglish" },
+                        ]
+                      : [
+                          { id: "ta-IN-ValluvarNeural", title: "Valluvar (Tamil Deep & Calm)", badge: "Tamil" },
+                          { id: "Fenrir", title: "Fenrir (Bold & Clear)", badge: "Neural" },
+                          { id: "Puck", title: "Puck (Friendly & Natural)", badge: "Neural" },
+                          { id: "en-IN-PrabhatNeural", title: "Prabhat (Indian English & Tanglish)", badge: "Tanglish" },
+                        ]
+                    ).map((v) => (
+                      <button
+                        key={v.id}
+                        type="button"
+                        onClick={() =>
+                          setVoiceConfig((prev) => ({
+                            ...prev,
+                            voicePersona: v.id as VoicePersonaId,
+                            voiceGender: VOICE_PERSONAS[v.id as VoicePersonaId].gender,
+                            pitch: VOICE_PERSONAS[v.id as VoicePersonaId].pitch,
+                            speed: VOICE_PERSONAS[v.id as VoicePersonaId].rate,
+                          }))
+                        }
+                        className={`p-3 rounded-xl border text-left transition flex items-center justify-between ${
+                          voiceConfig.voicePersona === v.id
+                            ? "bg-cyan-500/20 border-cyan-400 text-cyan-100 shadow-sm shadow-cyan-500/20"
+                            : "bg-black/30 border-white/10 text-slate-300 hover:border-white/25"
+                        }`}
+                      >
+                        <span className="text-xs font-bold">{v.title}</span>
+                        <span className="px-1.5 py-0.5 rounded text-[9px] font-semibold bg-cyan-500/20 text-cyan-300 shrink-0 ml-2">
+                          {v.badge}
+                        </span>
+                      </button>
+                    ))}
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-3 pt-1">
                     <button
                       type="button"
-                      onClick={() => handleTestVoice("ta")}
-                      className="px-4 py-2.5 rounded-xl bg-cyan-500/10 hover:bg-cyan-500/20 border border-cyan-400/40 text-cyan-200 text-xs font-bold flex items-center gap-2 transition shadow-sm hover:shadow-cyan-500/20"
+                      onClick={handlePreviewVoice}
+                      className="px-4 py-2 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-cyan-200 text-xs font-bold flex items-center gap-2 transition"
                     >
                       <Volume2 size={15} />
-                      <span>Test Tamil Voice ("வணக்கம் ராஜா, நான் ஏஞ்சல் ஏஐ...")</span>
+                      <span>Preview Voice</span>
                     </button>
                     <button
                       type="button"
-                      onClick={() => handleTestVoice("en")}
-                      className="px-4 py-2.5 rounded-xl bg-indigo-500/10 hover:bg-indigo-500/20 border border-indigo-400/40 text-indigo-200 text-xs font-bold flex items-center gap-2 transition shadow-sm hover:shadow-indigo-500/20"
+                      onClick={handleSaveVoice}
+                      className="px-5 py-2 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 transition shadow-lg shadow-cyan-500/25 active:scale-95"
                     >
-                      <Volume2 size={15} />
-                      <span>Test English Voice ("Hello Raja...")</span>
-                    </button>
-                    <button
-                      type="button"
-                      onClick={() => {
-                        setVoiceTestStatus("Playing Natural Briefing Voice...");
-                        angelVoice.speak(
-                          "Hello Raja, good afternoon! All your systems are running smoothly, reminders are synced, and I am ready whenever you need me.",
-                          undefined,
-                          () => setVoiceTestStatus("")
-                        );
-                      }}
-                      className="px-4 py-2.5 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-xs font-bold flex items-center gap-2 transition shadow-sm"
-                    >
-                      <Sparkles size={15} />
-                      <span>Test Natural Briefing Voice</span>
+                      <Save size={15} />
+                      <span>Save Avatar &amp; Voice</span>
                     </button>
                   </div>
-                </div>
-
-                <div className="pt-2">
-                  <button
-                    onClick={handleSaveVoice}
-                    className="px-6 py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-bold text-xs flex items-center gap-2 transition shadow-lg shadow-cyan-500/25 active:scale-95"
-                  >
-                    <Save size={15} />
-                    <span>Save AI Voice & Speech Settings</span>
-                  </button>
                 </div>
               </div>
             )}

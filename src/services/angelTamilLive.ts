@@ -1,23 +1,34 @@
 import { BrainOverview, angelAgentClient } from "./angelAgentClient";
-import { CloudBrainService, extractKeysList, loadAIProviders, loadAngelConfig } from "./cloudBrain";
+import {
+  CloudBrainService,
+  DEFAULT_GEMINI_MODEL,
+  extractKeysList,
+  isGemini3OrNewerModel,
+  loadAIProviders,
+  loadAngelConfig,
+} from "./cloudBrain";
 
 export type GoogleLiveStatus = "Live Connected" | "Connecting" | "Fallback / Ready";
 
 export const GEMINI_LIVE_MODELS = [
-  { id: "gemini-live-2.5-flash-native-audio", label: "Gemini Live 2.5 Flash (Native Audio)" },
   { id: "gemini-3.8-live", label: "Gemini 3.8 Live (Real-Time Voice)" },
-  { id: "gemini-2.5-flash-preview-native-audio-dialog", label: "Gemini 2.5 Flash Native Dialog" },
-  { id: "gemini-2.0-flash-exp", label: "Gemini 2.0 Flash Live (Legacy)" },
+  { id: DEFAULT_GEMINI_MODEL, label: "Gemini 3 Flash (Preview)" },
+  { id: "gemini-3.5-pro", label: "Gemini 3.5 Pro" },
+  { id: "gemini-3-pro", label: "Gemini 3 Pro" },
 ] as const;
 
 const GEMINI_LIVE_MODEL_KEY = "angel_gemini_live_model";
+const DEFAULT_GEMINI_LIVE_MODEL = GEMINI_LIVE_MODELS[0].id;
 
 export function getGeminiLiveModel(): string {
-  return localStorage.getItem(GEMINI_LIVE_MODEL_KEY) || "gemini-live-2.5-flash-native-audio";
+  const saved = localStorage.getItem(GEMINI_LIVE_MODEL_KEY) || "";
+  if (isGemini3OrNewerModel(saved)) return saved;
+  localStorage.setItem(GEMINI_LIVE_MODEL_KEY, DEFAULT_GEMINI_LIVE_MODEL);
+  return DEFAULT_GEMINI_LIVE_MODEL;
 }
 
 export function setGeminiLiveModel(model: string): void {
-  const clean = model.trim() || "gemini-live-2.5-flash-native-audio";
+  const clean = isGemini3OrNewerModel(model) ? model.trim() : DEFAULT_GEMINI_LIVE_MODEL;
   localStorage.setItem(GEMINI_LIVE_MODEL_KEY, clean);
   window.dispatchEvent(new CustomEvent("angel-google-live-status", { detail: { model: clean } }));
 }

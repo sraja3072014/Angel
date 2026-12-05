@@ -1,4 +1,10 @@
-import { AI_PROVIDERS_STORAGE_KEY, AIProviderConfig, loadAngelConfig } from "./cloudBrain";
+import {
+  AI_PROVIDERS_STORAGE_KEY,
+  AIProviderConfig,
+  DEFAULT_GEMINI_MODEL,
+  isGemini3OrNewerModel,
+  loadAngelConfig,
+} from "./cloudBrain";
 import { invoke } from "@tauri-apps/api/core";
 
 export type OmniProviderId = "omniroute" | "gemini" | "anthropic" | "sarvam" | "ollama";
@@ -112,11 +118,14 @@ async function callOmniRouteGateway(messages: OmniMessage[], model?: string, tem
   return content;
 }
 
-async function callGeminiDirect(messages: OmniMessage[], model = "gemini-2.5-flash"): Promise<string> {
+async function callGeminiDirect(messages: OmniMessage[], model = DEFAULT_GEMINI_MODEL): Promise<string> {
   const cfg = loadAngelConfig();
   const prov = getProviderConfig("gemini");
   const key = (prov?.apiKey || cfg.geminiKey || "").split(/[\n,]+/)[0]?.trim();
   if (!key) throw new Error("Gemini key missing");
+  const selectedModel = isGemini3OrNewerModel(model)
+    ? model.replace(/^(models\/)+/i, "")
+    : DEFAULT_GEMINI_MODEL;
 
   const systemMsg = messages.find((m) => m.role === "system")?.content || "";
   const contents = messages
@@ -126,7 +135,7 @@ async function callGeminiDirect(messages: OmniMessage[], model = "gemini-2.5-fla
       parts: [{ text: m.content }],
     }));
 
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent?key=${encodeURIComponent(key)}`;
+  const url = `https://generativelanguage.googleapis.com/v1beta/models/${selectedModel}:generateContent?key=${encodeURIComponent(key)}`;
   const res = await fetch(url, {
     method: "POST",
     headers: { "Content-Type": "application/json" },

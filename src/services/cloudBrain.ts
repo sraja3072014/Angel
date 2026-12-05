@@ -61,6 +61,27 @@ const MEMORY_STORAGE_KEY = "angel_ram_memory_v3";
 const TELEMETRY_STORAGE_KEY = "angel_usage_telemetry";
 export const AI_PROVIDERS_STORAGE_KEY = "angel_ai_providers";
 export const AI_BRAIN_CONFIG_KEY = "angel_ai_brain_config";
+export const DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview";
+
+const GEMINI_MODEL_FALLBACKS = [
+  DEFAULT_GEMINI_MODEL,
+  "gemini-3.5-pro",
+  "gemini-3-pro",
+] as const;
+
+export function isGemini3OrNewerModel(model: string): boolean {
+  const cleanModel = model.trim().replace(/^(models\/)+/i, "");
+  return /^gemini-(?:[3-9]|\d{2,})/i.test(cleanModel);
+}
+
+export function isGeminiModelName(model: string): boolean {
+  return /^(?:models\/)*gemini-/i.test(model.trim());
+}
+
+function isLegacyGeminiModel(model: string): boolean {
+  const cleanModel = model.trim().replace(/^(models\/)+/i, "");
+  return /^gemini-2\.(?:0|5)(?:-|$)/i.test(cleanModel);
+}
 
 export const DEFAULT_AI_PROVIDERS: AIProviderConfig[] = [
   {
@@ -82,8 +103,8 @@ export const DEFAULT_AI_PROVIDERS: AIProviderConfig[] = [
     category: "cloud",
     apiKey: "",
     endpoint: "https://generativelanguage.googleapis.com",
-    defaultModel: "gemini-2.5-pro",
-    availableModels: ["gemini-2.5-pro", "gemini-2.0-flash", "claude-3-7-sonnet-latest", "gpt-4.1"],
+    defaultModel: "gemini-3.5-pro",
+    availableModels: ["gemini-3-flash-preview", "gemini-3.5-pro", "gemini-3-pro", "claude-3-7-sonnet-latest", "gpt-4.1"],
     enabled: true,
     status: "missing_key",
     description: "Antigravity Multi-Agent Cloud Brain — deep reasoning, code synthesis & tool orchestration.",
@@ -96,11 +117,11 @@ export const DEFAULT_AI_PROVIDERS: AIProviderConfig[] = [
     category: "cloud",
     apiKey: "",
     endpoint: "https://generativelanguage.googleapis.com",
-    defaultModel: "gemini-2.5-pro",
-    availableModels: ["gemini-2.5-pro", "gemini-2.0-flash", "gemini-1.5-pro", "gemini-1.5-flash"],
+    defaultModel: DEFAULT_GEMINI_MODEL,
+    availableModels: [...GEMINI_MODEL_FALLBACKS],
     enabled: true,
     status: "missing_key",
-    description: "Gemini 2.5 Pro & 2.0. Native multimodal vision & ultra-fast reasoning.",
+    description: "Gemini 3+ multimodal vision and reasoning models.",
     consoleUrl: "https://aistudio.google.com/app/apikey",
     capabilities: ["🔧 TOOL CALLING", "≋ STREAMING", "👁 VISION", "</> CODE GEN"],
   },
@@ -248,11 +269,11 @@ export const DEFAULT_AI_PROVIDERS: AIProviderConfig[] = [
 
 export async function fetchGeminiLiveModels(apiKey: string): Promise<{ models: string[]; autoSelected: string }> {
   const trimmed = apiKey ? apiKey.trim() : "";
-  const fallbackModels = ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"];
+  const fallbackModels = [...GEMINI_MODEL_FALLBACKS];
   if (!trimmed) {
     return {
       models: fallbackModels,
-      autoSelected: "gemini-2.5-flash",
+      autoSelected: DEFAULT_GEMINI_MODEL,
     };
   }
 
@@ -280,33 +301,30 @@ export async function fetchGeminiLiveModels(apiKey: string): Promise<{ models: s
         return methods.includes("generateContent");
       })
       .map((m) => (m.name || "").replace(/^models\//, ""))
-      .filter((m) => m && !m.includes("embedding") && !m.includes("aqa"));
+      .filter(
+        (m) =>
+          m &&
+          isGemini3OrNewerModel(m) &&
+          !m.toLowerCase().includes("embedding") &&
+          !m.toLowerCase().includes("aqa")
+      );
 
     if (contentModels.length === 0) {
       return {
         models: fallbackModels,
-        autoSelected: "gemini-2.0-flash",
+        autoSelected: DEFAULT_GEMINI_MODEL,
       };
     }
 
-    // Rank candidates: fast flash models first, then pro models
-    const priorityCandidates = [
-      "gemini-2.0-flash",
-      "gemini-2.5-flash",
-      "gemini-1.5-flash",
-      "gemini-2.5-pro",
-      "gemini-1.5-pro",
-    ];
-
     let autoSelected = "";
-    for (const cand of priorityCandidates) {
+    for (const cand of GEMINI_MODEL_FALLBACKS) {
       if (contentModels.includes(cand)) {
         autoSelected = cand;
         break;
       }
     }
     if (!autoSelected) {
-      const flashMatch = contentModels.find((m) => m.toLowerCase().includes("flash"));
+      const flashMatch = contentModels.find((m) => /flash/i.test(m));
       autoSelected = flashMatch || contentModels[0];
     }
 
@@ -318,7 +336,7 @@ export async function fetchGeminiLiveModels(apiKey: string): Promise<{ models: s
     console.warn("Failed to fetch live Gemini models:", e);
     return {
       models: fallbackModels,
-      autoSelected: "gemini-2.0-flash",
+      autoSelected: DEFAULT_GEMINI_MODEL,
     };
   }
 }
@@ -450,6 +468,7 @@ export function loadAIProviders(): AIProviderConfig[] {
         storedProviders = JSON.parse(rawLegacy) || [];
       } catch {}
     }
+    let modelSettingsMigrated = false;
 
     // Migration: separate legacy openrouter into freellmapi & pure openrouter
     const legacyOpenRouter = storedProviders.find((p) => p.id === "openrouter");
@@ -493,17 +512,28 @@ export function loadAIProviders(): AIProviderConfig[] {
             ? existing.availableModels
             : def.availableModels;
 
-        // Auto-migrate stale Gemini models while preserving live-discovered models
-        if (def.id === "gemini") {
-          const isStale = (m: string) =>
-            !m || m.includes("3.8") || m.includes("3.5") || m === "gemini-2.5-flash-preview";
-          const cleanedAvail = (availModels || []).filter((m) => !isStale(m));
+        if (def.id === "gemini" || def.id === "antigravity") {
+          const currentModels = availModels || [];
+          const cleanedModels = currentModels.filter((model) => {
+            if (def.id === "gemini") return isGemini3OrNewerModel(model);
+            return !isGeminiModelName(model) || isGemini3OrNewerModel(model);
+          });
+          if (cleanedModels.length !== currentModels.length) {
+            modelSettingsMigrated = true;
+          }
           availModels =
-            cleanedAvail.length > 0
-              ? cleanedAvail
-              : ["gemini-2.5-flash", "gemini-2.5-pro", "gemini-2.0-flash"];
-          if (isStale(defModel)) {
-            defModel = availModels[0] || "gemini-2.5-flash";
+            cleanedModels.length > 0
+              ? cleanedModels
+              : def.id === "gemini"
+                ? [...GEMINI_MODEL_FALLBACKS]
+                : def.availableModels;
+
+          if (
+            (def.id === "gemini" || isGeminiModelName(defModel)) &&
+            !isGemini3OrNewerModel(defModel)
+          ) {
+            defModel = def.id === "gemini" ? DEFAULT_GEMINI_MODEL : "gemini-3.5-pro";
+            modelSettingsMigrated = true;
           }
         }
 
@@ -573,14 +603,13 @@ export function loadAIProviders(): AIProviderConfig[] {
       }
     }
 
-    // Auto-migrate stale saved primary model in localStorage
+    // Migrate any saved pre-Gemini-3 model selection.
     try {
       const currentPrimary = localStorage.getItem("angel_primary_model");
-      if (
-        currentPrimary &&
-        (currentPrimary.includes("3.8") || currentPrimary.includes("3.5") || currentPrimary === "gemini-2.5-flash-preview")
-      ) {
-        localStorage.setItem("angel_primary_model", "gemini-2.5-flash");
+      const selectedModel = currentPrimary?.replace(/^gemini::/i, "") || "";
+      if (selectedModel && isLegacyGeminiModel(selectedModel)) {
+        localStorage.setItem("angel_primary_model", DEFAULT_GEMINI_MODEL);
+        modelSettingsMigrated = true;
       }
     } catch {}
 
@@ -594,6 +623,10 @@ export function loadAIProviders(): AIProviderConfig[] {
       gemini.status = getProviderKeys("gemini").length > 0 ? "ready" : "missing_key";
     }
 
+    if (modelSettingsMigrated) {
+      saveAIProviders(merged);
+    }
+
     return merged;
   } catch {
     return DEFAULT_AI_PROVIDERS;
@@ -602,20 +635,52 @@ export function loadAIProviders(): AIProviderConfig[] {
 
 export function saveAIProviders(providers: AIProviderConfig[]) {
   try {
-    localStorage.setItem(AI_PROVIDERS_STORAGE_KEY, JSON.stringify(providers));
+    const normalizedProviders = providers.map((provider) => {
+      if (provider.id !== "gemini" && provider.id !== "antigravity") return provider;
+
+      const currentModels = provider.availableModels || [];
+      const availableModels = currentModels.filter((model) =>
+        provider.id === "gemini"
+          ? isGemini3OrNewerModel(model)
+          : !isGeminiModelName(model) || isGemini3OrNewerModel(model)
+      );
+      const defaultModel =
+        provider.id === "gemini" && !isGemini3OrNewerModel(provider.defaultModel)
+          ? DEFAULT_GEMINI_MODEL
+          : provider.id === "antigravity" &&
+              isGeminiModelName(provider.defaultModel) &&
+              !isGemini3OrNewerModel(provider.defaultModel)
+            ? "gemini-3.5-pro"
+            : provider.defaultModel;
+
+      return {
+        ...provider,
+        defaultModel,
+        availableModels:
+          provider.id === "gemini" && availableModels.length === 0
+            ? [...GEMINI_MODEL_FALLBACKS]
+            : availableModels,
+      };
+    });
+
+    localStorage.setItem(AI_PROVIDERS_STORAGE_KEY, JSON.stringify(normalizedProviders));
     const brainConfig = {
-      providers,
+      providers: normalizedProviders,
       updatedAt: new Date().toISOString(),
     };
     localStorage.setItem(AI_BRAIN_CONFIG_KEY, JSON.stringify(brainConfig));
 
-    const gemini = providers.find((p) => p.id === "gemini");
+    const gemini = normalizedProviders.find((p) => p.id === "gemini");
     if (gemini) {
-      const firstKey = extractKeysList(gemini.apiKey)[0] || "";
+      const firstKey = extractKeysList(gemini.apiKey).find((key) => key.trim().startsWith("AIza"))?.trim() || "";
       if (firstKey) {
         localStorage.setItem("angel_gemini_key", firstKey);
         const cfg = loadAngelConfig();
         saveAngelConfig({ ...cfg, geminiKey: firstKey });
+      } else {
+        localStorage.removeItem("angel_gemini_key");
+        const cfg = loadAngelConfig();
+        if (cfg.geminiKey) saveAngelConfig({ ...cfg, geminiKey: "" });
       }
     }
   } catch {}
@@ -776,26 +841,24 @@ export async function testProviderConnection(provider: AIProviderConfig): Promis
 
       // Auto-discover live models
       let liveModels: string[] = [];
-      let autoModel = provider.defaultModel;
+      let autoModel = isGemini3OrNewerModel(provider.defaultModel)
+        ? provider.defaultModel.replace(/^(models\/)+/i, "")
+        : DEFAULT_GEMINI_MODEL;
       try {
         const liveRes = await fetchGeminiLiveModels(trimmedKey);
         liveModels = liveRes.models;
-        if (!autoModel || autoModel.includes("3.8") || autoModel === "gemini-2.5-flash-preview") {
+        if (!isGemini3OrNewerModel(provider.defaultModel)) {
           autoModel = liveRes.autoSelected;
         }
       } catch {}
 
-      const rawTarget = (autoModel || "gemini-2.0-flash").replace(/^(models\/)+/, "").trim();
-      const targetModel =
-        rawTarget.includes("3.8") || rawTarget === "gemini-2.5-flash-preview"
-          ? "gemini-2.0-flash"
-          : rawTarget;
-
-      const modelsToTry = [targetModel];
-      if (!modelsToTry.includes("gemini-2.0-flash")) modelsToTry.push("gemini-2.0-flash");
-      if (!modelsToTry.includes("gemini-2.5-flash")) modelsToTry.push("gemini-2.5-flash");
-      if (!modelsToTry.includes("gemini-2.5-pro")) modelsToTry.push("gemini-2.5-pro");
-      if (!modelsToTry.includes("gemini-1.5-flash")) modelsToTry.push("gemini-1.5-flash");
+      const modelsToTry = Array.from(
+        new Set([
+          autoModel,
+          ...GEMINI_MODEL_FALLBACKS,
+          ...liveModels.filter(isGemini3OrNewerModel),
+        ])
+      );
 
       let lastErrMessage = "";
       for (const modelName of modelsToTry) {
@@ -815,7 +878,7 @@ export async function testProviderConnection(provider: AIProviderConfig): Promis
           if (res.ok) {
             return {
               ok: true,
-              message: modelName === targetModel ? `Connected • ${latencyMs}ms (${modelName})` : `Connected (${modelName} fallback) • ${latencyMs}ms`,
+              message: modelName === autoModel ? `Connected • ${latencyMs}ms (${modelName})` : `Connected (${modelName} fallback) • ${latencyMs}ms`,
               latencyMs,
               models: liveModels.length > 0 ? liveModels : undefined,
             };
@@ -840,7 +903,7 @@ export async function testProviderConnection(provider: AIProviderConfig): Promis
             const latencyMs = Math.round(performance.now() - startTime);
             return {
               ok: true,
-              message: modelName === targetModel ? `Connected • ${latencyMs}ms (${modelName})` : `Connected (${modelName} fallback) • ${latencyMs}ms`,
+              message: modelName === autoModel ? `Connected • ${latencyMs}ms (${modelName})` : `Connected (${modelName} fallback) • ${latencyMs}ms`,
               latencyMs,
               models: liveModels.length > 0 ? liveModels : undefined,
             };
@@ -1670,7 +1733,7 @@ Return ONLY valid JSON with exact keys:
 Never use destructive commands (rm, del, format).`;
 
       const res = await ai.models.generateContent({
-        model: "gemini-2.5-pro",
+        model: DEFAULT_GEMINI_MODEL,
         contents: forgePrompt,
       });
       const cleanJson = (res.text || "").replace(/```json|```/g, "").trim();
@@ -1793,15 +1856,18 @@ Never use destructive commands (rm, del, format).`;
     }
 
     const cleanModelName = (m: string) => m.replace(/^(models\/)+/, "").trim();
-    const ladder = ["gemini-2.5-flash"];
+    const ladder: string[] = [...GEMINI_MODEL_FALLBACKS];
     if (provider.defaultModel) {
       const customModel = cleanModelName(provider.defaultModel);
-      if (customModel && !customModel.includes("3.8") && !customModel.includes("3.5")) {
+      if (isGemini3OrNewerModel(customModel)) {
         if (!ladder.includes(customModel)) ladder.push(customModel);
       }
     }
-    for (const fallbackModel of ["gemini-2.5-pro", "gemini-2.0-flash"]) {
-      if (!ladder.includes(fallbackModel)) ladder.push(fallbackModel);
+    for (const fallbackModel of provider.availableModels || []) {
+      const cleanFallback = cleanModelName(fallbackModel);
+      if (isGemini3OrNewerModel(cleanFallback) && !ladder.includes(cleanFallback)) {
+        ladder.push(cleanFallback);
+      }
     }
 
     // Try keys sequentially if 429 occurs
@@ -1847,7 +1913,7 @@ Never use destructive commands (rm, del, format).`;
         } catch (e: any) {
           const msg = e?.message || "";
           console.warn(`Gemini model ${model} error (${msg}). Cascading to next model...`);
-          // Automatically try next model in ladder ("gemini-3.8-flash-lite")
+          // Automatically try the next supported Gemini 3+ model in the ladder.
           continue;
         }
       }
@@ -2191,7 +2257,9 @@ Never use destructive commands (rm, del, format).`;
 
     // Ensure selected provider uses activeModel if it belongs to this provider, or auto-picks a healthy model
     const resolveEffectiveProvider = (p: AIProviderConfig): AIProviderConfig => {
-      const avail = (p.availableModels || []).filter((m) => m && !m.includes("3.8") && !m.includes("3.5"));
+      const avail = (p.availableModels || []).filter(
+        (model) => model && (!isGeminiModelName(model) || isGemini3OrNewerModel(model))
+      );
       let chosenModel = p.defaultModel;
       if (
         !screenImageBase64 &&
@@ -2269,7 +2337,7 @@ Never use destructive commands (rm, del, format).`;
         executionList.push({
           ...geminiProvider,
           apiKey: configuredGeminiKey || geminiProvider.apiKey,
-          defaultModel: "gemini-2.5-flash",
+          defaultModel: DEFAULT_GEMINI_MODEL,
         });
       } else {
         const ollama = providers.find((p) => p.id === "ollama" && isConfigured(p));
@@ -2339,11 +2407,11 @@ Never use destructive commands (rm, del, format).`;
       }
     }
 
-    if (!screenImageBase64 && isTamilConversation && hasGeminiApiKey && !isExplicitOffline && geminiProvider) {
+    if (!screenImageBase64 && hasGeminiApiKey && !isExplicitOffline && geminiProvider) {
       const preferredGemini: AIProviderConfig = {
         ...geminiProvider,
         apiKey: configuredGeminiKey || geminiProvider.apiKey,
-        defaultModel: "gemini-2.5-flash",
+        defaultModel: DEFAULT_GEMINI_MODEL,
       };
       for (let i = executionList.length - 1; i >= 0; i--) {
         if (executionList[i].id === "gemini") executionList.splice(i, 1);
@@ -2356,12 +2424,41 @@ Never use destructive commands (rm, del, format).`;
       executionList.push(...anyEnabled);
     }
 
+    // Lock Main Angel (non-explicit-offline) strictly to Online Cloud Brain (never tiny 1.4b/local GGUF models)
+    if (!isExplicitOffline) {
+      for (let i = executionList.length - 1; i >= 0; i--) {
+        if (executionList[i].category === "local" || executionList[i].id === "ollama" || executionList[i].id === "local_lmstudio") {
+          executionList.splice(i, 1);
+        }
+      }
+      if (executionList.length === 0 && hasGeminiApiKey && geminiProvider) {
+        executionList.push({
+          ...geminiProvider,
+          apiKey: configuredGeminiKey || geminiProvider.apiKey,
+          defaultModel: DEFAULT_GEMINI_MODEL,
+        });
+      }
+      if (executionList.length === 0) {
+        throw new Error(
+          "Main Angel requires an Online Cloud Brain (Gemini API key AIza...). Configure your Gemini key in Menu -> AI Brain."
+        );
+      }
+    }
+
     const isAutoRouting = targetProvider.id === "auto" || autoFailover;
     let lastError: any = null;
     let failoverRecoveryCount = 0;
 
     for (let i = 0; i < executionList.length; i++) {
-      const provider = resolveEffectiveProvider(executionList[i]);
+      const resolvedProvider = resolveEffectiveProvider(executionList[i]);
+      const provider =
+        !isExplicitOffline && hasGeminiApiKey && resolvedProvider.id === "gemini"
+          ? {
+              ...resolvedProvider,
+              apiKey: configuredGeminiKey || resolvedProvider.apiKey,
+              defaultModel: DEFAULT_GEMINI_MODEL,
+            }
+          : resolvedProvider;
       if (
         isTamilConversation &&
         hasGeminiApiKey &&
@@ -2477,7 +2574,7 @@ export function getVerifiedDashboardModels(): VerifiedDashboardModel[] {
 
     if ((isLocal && (p.enabled || p.id === "ollama" || p.id === "freellmapi")) || hasKey || isVerified) {
       const healthyAvail = (p.availableModels || []).filter(
-        (m) => m && !m.includes("3.8") && !m.includes("3.5") && m !== "gemini-2.5-flash-preview"
+        (model) => model && (!isGeminiModelName(model) || isGemini3OrNewerModel(model))
       );
       let primaryModel = p.defaultModel;
       if (!primaryModel || (healthyAvail.length > 0 && !healthyAvail.includes(primaryModel))) {

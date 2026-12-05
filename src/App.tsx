@@ -36,6 +36,7 @@ import {
   Users,
   Wrench,
   Settings,
+  Download,
 } from "lucide-react";
 import "./App.css";
 import {
@@ -88,6 +89,7 @@ import { ActionPayload, executeActionIntent } from "./services/actionExecutor";
 import { ActionResultCard } from "./components/ActionResultCard";
 import { AgentStepLog, runAutonomousAgent, shouldUseAutonomousAgent, UiActionArgs } from "./services/autonomousAgent";
 import { useAngelVoice } from "./hooks/useAngelVoice";
+import { generatePosterOrImage } from "./services/imageGen";
 import type { VisionFixResult } from "./components/VisionFixHUD";
 const VisionFixHUD = lazy(() =>
   import("./components/VisionFixHUD").then((m) => ({ default: m.VisionFixHUD }))
@@ -128,6 +130,7 @@ import { runInvestigationResearch, runTeamOrchestrator, shouldActivateTeamOrches
 import { shouldUsePmTeamWorkflow } from "./services/angelTeamWorkflow";
 import { syncMainAngelSelectionToRouting } from "./services/angelModelRouter";
 import { tryHandleLocalTimeOrDate } from "./utils/quickUtilities";
+import { SupportContactCard } from "./components/SupportContactCard";
 
 interface ChatMessage {
   id: string;
@@ -138,6 +141,8 @@ interface ChatMessage {
   actionPayload?: ActionPayload;
   agentStep?: string;
   agentLogs?: AgentStepLog[];
+  generatedImageUrl?: string;
+  generatedImagePrompt?: string;
 }
 
 const brain = new CloudBrainService();
@@ -209,6 +214,26 @@ const MemoizedChatMessage = memo(function MemoizedChatMessage({
 
         {msg.role === "assistant" && msg.actionPayload && (
           <ActionResultCard payload={msg.actionPayload} />
+        )}
+
+        {msg.role === "assistant" && msg.generatedImageUrl && (
+          <div className="mt-3 space-y-2">
+            <img
+              src={msg.generatedImageUrl}
+              alt={msg.generatedImagePrompt || "Generated image"}
+              className="w-full max-w-md rounded-2xl border border-white/15 shadow-lg object-contain bg-black/40"
+            />
+            <div>
+              <a
+                href={msg.generatedImageUrl}
+                download={`angel_image_${Date.now()}.png`}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-cyan-200 text-xs font-bold transition"
+              >
+                <Download size={13} />
+                <span>Download PNG</span>
+              </a>
+            </div>
+          </div>
         )}
 
         {msg.role === "assistant" && msg.text && (
@@ -688,12 +713,17 @@ export default function App() {
       const cleanNew = finalText.trim();
       if (cleanNew) {
         lastVoiceDraftRef.current = "";
-        handleSendMessageRef.current?.(cleanNew);
+        const sendPromise = handleSendMessageRef.current?.(cleanNew);
+        if (sendPromise) {
+          void sendPromise.then(rearmAfterTts, rearmAfterTts);
+        } else {
+          rearmAfterTts();
+        }
       }
     },
   });
 
-  // Click-to-Toggle Microphone directly inside Main Prompt Box
+  // The composer mic starts continuous conversation and remains the stop control between turns.
   const handleToggleMicrophone = async () => {
     setMicErrorMessage(null);
     interruptAndBargeIn();
@@ -702,7 +732,7 @@ export default function App() {
       setSpeaking(false);
     }
 
-    if (mainVoiceListening) {
+    if (mainVoiceListening || continuousMode) {
       stopDiscussionAndFinalize();
     } else {
       toggleMainVoiceDiscussion();
@@ -766,11 +796,16 @@ export default function App() {
       setContinuousMode(false);
     }
 
-    // Screen Context & Vision Assistant triggers
-    if (
-      /இந்த\s*ஸ்கிரீனைப்\s*பார்|இந்த கோடு எரரைச் சரிசெய்|ஸ்கிரீன்.*(?:விளக்கு|பார்)|\b(look at (?:my )?screen|fix this error|explain this screen|what is on my screen)\b/i.test(
+    // Screen Context & Vision Assistant triggers (exclude UI-add commands like "ஸ்கிரீன்ல ஆட் பண்ணு" / "add to screen")
+    const isUiScreenEditCmd =
+      /ஸ்கிரீன்(?:ல|ல்).*(?:ஆட்|சேர்|போடு)|\b(add|put|show)\s+(?:it\s+)?(?:on|to)\s+(?:the\s+)?screen\b/i.test(
         prompt
-      )
+      );
+    if (
+      !isUiScreenEditCmd &&
+      (/ஸ்கிரீன்ல\s*என்ன\s*தெரியுது|திரையைப்\s*பார்|பிரவுசர்\s*விண்டோ(?:வைப்\s*பார்|\s*ஷேர்)?|இந்த\s*ஸ்கிரீனைப்\s*பார்|இந்த கோடு எரரைச் சரிசெய்|\b(look at (?:my )?screen|check (?:my )?screen|fix this error|explain this screen|what is on my screen)\b/i.test(
+        prompt
+      ))
     ) {
       const visionUserMsg: ChatMessage = {
         id: `user_${Date.now()}`,
@@ -807,6 +842,68 @@ export default function App() {
             id: `assistant_${Date.now() + 1}`,
             role: "assistant",
             text: `Screen capture failed: ${err?.message || err}`,
+            timestamp: formattedTime,
+          },
+        ]);
+      } finally {
+        setIsProcessing(false);
+      }
+      return;
+    }
+
+    // Real Image / Poster Generation when user asks to convert prompt/flyer to an image
+    if (
+      /இமேஜா.*கன்வெர்ட்|போட்டோவா.*(?:மாத்து|கொடு)|இமேஜ்.*பண்ணு|\b(convert.*(?:to\s*)?(?:image|photo)|generate\s*(?:an?\s*)?(?:image|poster|flyer)|create\s*(?:an?\s*)?(?:image|poster))\b/i.test(
+        prompt
+      )
+    ) {
+      const imgUserMsg: ChatMessage = {
+        id: `user_${Date.now()}`,
+        role: "user",
+        text: prompt,
+        timestamp: formattedTime,
+      };
+      setMessages((prev) => [...prev, imgUserMsg]);
+      setIsProcessing(true);
+      try {
+        const lastAssistantText = [...messages].reverse().find((m) => m.role === "assistant" && m.text)?.text || "";
+        const refersToPrevious =
+          /நம்ம\s*குடுத்த|மேலே\s*உள்ள|above\s*prompt|that\s*(?:poster|flyer|prompt|layout)/i.test(prompt) ||
+          prompt.length < 70;
+        const rawSource = refersToPrevious && lastAssistantText ? `${lastAssistantText}\n\nRequest: ${prompt}` : prompt;
+        let visualPrompt = rawSource;
+        try {
+          visualPrompt = await brain.askGemini(
+            `Convert this into a concise, vivid English image generation prompt (under 60 words, high quality poster/photo description). Output ONLY the prompt:\n\n${rawSource}`,
+            { skipCache: true }
+          );
+        } catch {}
+        const generated = await generatePosterOrImage(visualPrompt || prompt);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `assistant_${Date.now() + 1}`,
+            role: "assistant",
+            text: `உங்கள் படம் தயாராகிவிட்டது! (${generated.usedEngine})`,
+            actionExecuted: `Image Generated (${generated.usedEngine})`,
+            generatedImageUrl: generated.imageUrl,
+            generatedImagePrompt: visualPrompt,
+            timestamp: formattedTime,
+          },
+        ]);
+        if (!voiceMuted) {
+          voiceRef.current?.speak("உங்கள் படம் தயாராகிவிட்டது, ராஜா!", () => setSpeaking(true), () => {
+            setSpeaking(false);
+            rearmAfterTts();
+          });
+        }
+      } catch (err: any) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `assistant_${Date.now() + 1}`,
+            role: "assistant",
+            text: `Image generation failed: ${err?.message || err}`,
             timestamp: formattedTime,
           },
         ]);
@@ -1710,7 +1807,6 @@ NEVER produce any Python (.py) code or dependencies.`;
         )
       );
 
-      let firstSentenceSpoken = false;
       let latestChunk = "";
       let chunkRafId: number | null = null;
       const flushChunk = () => {
@@ -1727,20 +1823,6 @@ NEVER produce any Python (.py) code or dependencies.`;
           latestChunk = chunk;
           if (chunkRafId === null) {
             chunkRafId = window.requestAnimationFrame(flushChunk);
-          }
-        },
-        onFirstSentence: (firstSentence) => {
-          if (!voiceMuted && !firstSentenceSpoken && firstSentence.trim()) {
-            firstSentenceSpoken = true;
-            voiceRef.current?.speak(
-              firstSentence,
-              () => setSpeaking(true),
-              () => {
-                setSpeaking(false);
-                rearmAfterTts();
-              },
-              { turnId: assistantMsgId, isFirstSentence: true }
-            );
           }
         },
       });
@@ -1764,8 +1846,7 @@ NEVER produce any Python (.py) code or dependencies.`;
         });
       }
 
-      // Speak completed reply only if onFirstSentence did not already speak this turn
-      if (!voiceMuted && !firstSentenceSpoken) {
+      if (!voiceMuted) {
         voiceRef.current?.speak(
           fullReply,
           () => setSpeaking(true),
@@ -1851,28 +1932,14 @@ NEVER produce any Python (.py) code or dependencies.`;
     setMicErrorMessage(null);
   };
 
-  // Screen Vision AI (Rust capture with browser canvas fallback)
+  // Screen Vision AI uses native capture because WebView2 screen sharing is unreliable.
   const handleScreenVision = async () => {
     try {
-      let b64 = "";
-      try {
-        b64 = await invoke<string>("capture_screen_base64");
-      } catch {
-        // Browser fallback via getDisplayMedia frame capture
-        const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
-        const video = document.createElement("video");
-        video.srcObject = stream;
-        await video.play();
-        const canvas = document.createElement("canvas");
-        canvas.width = Math.min(1280, video.videoWidth || 1280);
-        canvas.height = Math.round(canvas.width * ((video.videoHeight || 720) / (video.videoWidth || 1280)));
-        const ctx = canvas.getContext("2d");
-        ctx?.drawImage(video, 0, 0, canvas.width, canvas.height);
-        stream.getTracks().forEach((t) => t.stop());
-        b64 = canvas.toDataURL("image/jpeg", 0.85);
+      const cleanB64 = (await invoke<string>("capture_screen_base64")).trim();
+      if (!cleanB64 || cleanB64.length % 4 !== 0 || !cleanB64.startsWith("/9j/") ||
+          !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanB64)) {
+        throw new Error("Native screen capture did not return a valid JPEG base64 image.");
       }
-      const cleanB64 = b64.replace(/^data:image\/[a-zA-Z+]+;base64,/, "").trim();
-      if (!cleanB64) throw new Error("Empty screen capture");
       const prompt = "Look at my screen right now. Explain what is visible and summarize any open dialogs or errors.";
       await handleSendMessage(prompt, cleanB64);
     } catch (err: any) {
@@ -2069,7 +2136,7 @@ NEVER produce any Python (.py) code or dependencies.`;
         )}
 
         {/* CENTER WORKSPACE BODY */}
-        <main className={`flex-1 overflow-hidden flex flex-col ${workspaceMode === "workshop" ? "p-3 sm:p-5" : "overflow-y-auto px-4 py-6 justify-between"}`}>
+        <main className={`flex-1 overflow-hidden flex flex-col ${workspaceMode === "workshop" ? "p-3 sm:p-5" : "px-0 pt-2 pb-1 justify-between"}`}>
           {workspaceMode === "workshop" ? (
             <div className="w-full h-full flex flex-col min-h-0 gap-3 animate-in fade-in zoom-in-95 duration-200">
               {/* Unified 3D Workshop Sub-Tabs: 3D Viewport | Tools | Satellite Map | Team */}
@@ -2332,52 +2399,44 @@ NEVER produce any Python (.py) code or dependencies.`;
             <>
               {/* CASE A: No messages yet -> Clean Hero Greeting */}
               {messages.length === 0 ? (
-                <div className="flex-1 flex flex-col items-center justify-end pb-5 sm:pb-7 text-center max-w-2xl mx-auto">
+                <div className="flex-1 flex flex-col items-center justify-end px-4 pb-5 sm:pb-7 text-center max-w-2xl mx-auto">
                   <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-white drop-shadow-md">
                     Where should we start?
                   </h1>
                 </div>
               ) : (
-                /* CASE B: Conversation Stream */
-                <div className="flex-1 max-w-3xl w-full mx-auto space-y-4 pb-6 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-                  {messages.map((msg, idx) => (
-                    <MemoizedChatMessage
-                      key={msg.id}
-                      msg={msg}
-                      isStreamingPlaceholder={isProcessing && idx === messages.length - 1}
-                      copied={copiedId === msg.id}
-                      onSpeak={handleSpeakMessage}
-                      onCopy={handleCopyText}
-                    />
-                  ))}
-                  <div ref={messagesEndRef} />
+                /* CASE B: Full-Viewport Width Invisible Scroll Container */
+                <div className="w-full flex-1 overflow-y-auto px-4 py-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  <div className="max-w-3xl w-full mx-auto space-y-4 pb-4">
+                    {messages.map((msg, idx) => (
+                      <MemoizedChatMessage
+                        key={msg.id}
+                        msg={msg}
+                        isStreamingPlaceholder={isProcessing && idx === messages.length - 1}
+                        copied={copiedId === msg.id}
+                        onSpeak={handleSpeakMessage}
+                        onCopy={handleCopyText}
+                      />
+                    ))}
+                    <div ref={messagesEndRef} />
+                  </div>
                 </div>
               )}
             </>
           )}
 
           {/* 4. RAISED TRANSLUCENT ACRYLIC PROMPT COMPOSER */}
-          <div className={`w-full max-w-3xl mx-auto mt-auto pt-2 space-y-2.5 ${isMobileViewport ? "mb-2 pb-2" : "mb-10 pb-8"}`}>
-            {continuousMode && (
-              <div className="flex items-center justify-center">
-                <div className="inline-flex items-center gap-1.5 px-2.5 py-0.5 rounded-full bg-emerald-500/10 border border-emerald-400/30 text-emerald-200 text-[11px] font-medium">
-                  <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
-                  <span>Continuous Talk Active</span>
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setContinuousMode(false);
-                      if (mainVoiceListening) stopDiscussionAndFinalize();
-                    }}
-                    className="ml-1 px-1.5 py-0.5 rounded-full bg-rose-500/70 hover:bg-rose-500 text-white text-[9px] font-bold transition"
-                  >
-                    Stop
-                  </button>
-                </div>
-              </div>
-            )}
-            {/* CLEAN MINIMAL PROMPT BOX */}
-            <div className="rounded-3xl bg-white/[0.04] border border-white/15 backdrop-blur-2xl shadow-[0_8px_40px_rgba(0,0,0,0.65)] px-4 py-3 flex flex-col gap-2 relative">
+          <div
+            className={`w-full max-w-3xl mx-auto px-4 mt-auto pt-1.5 space-y-2 ${
+              messages.length > 0 || isMobileViewport ? "mb-2 pb-2" : "mb-10 pb-8"
+            }`}
+          >
+            {/* CLEAN MINIMAL PROMPT BOX (Compact when docked) */}
+            <div
+              className={`rounded-3xl bg-white/[0.04] border border-white/15 backdrop-blur-2xl shadow-[0_8px_40px_rgba(0,0,0,0.65)] flex flex-col relative transition-all duration-200 ${
+                messages.length > 0 ? "px-3.5 py-2 min-h-[46px] gap-1.5" : "px-4 py-3 gap-2"
+              }`}
+            >
               {/* Top / Main Area: Clean auto-expanding text input (live Tamil voice streams directly here) */}
               <textarea
                 rows={1}
@@ -2393,7 +2452,7 @@ NEVER produce any Python (.py) code or dependencies.`;
                   lastVoiceDraftRef.current = "";
                   setInput(e.target.value);
                   e.target.style.height = "auto";
-                  e.target.style.height = `${Math.min(144, e.target.scrollHeight)}px`;
+                  e.target.style.height = `${Math.min(140, e.target.scrollHeight)}px`;
                 }}
                 onKeyDown={(e) => {
                   if (e.key === "Enter" && !e.shiftKey) {
@@ -2401,7 +2460,7 @@ NEVER produce any Python (.py) code or dependencies.`;
                     handleSendMessage();
                   }
                 }}
-                className="w-full resize-none bg-transparent border-0 text-xs sm:text-sm text-white placeholder-slate-400 focus:outline-none max-h-36 overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden leading-relaxed"
+                className="w-full resize-none bg-transparent border-0 text-xs sm:text-sm text-white placeholder-slate-400 focus:outline-none max-h-[140px] overflow-y-auto [scrollbar-width:none] [&::-webkit-scrollbar]:hidden leading-relaxed"
               />
 
               {/* Bottom Action Row */}
@@ -2547,7 +2606,6 @@ NEVER produce any Python (.py) code or dependencies.`;
                         [
                           { title: "Smart Router", items: verifiedModels.filter((m) => m.category === "router") },
                           { title: "Online", items: verifiedModels.filter((m) => m.category === "online") },
-                          { title: "Offline / Local", items: verifiedModels.filter((m) => m.category === "offline") },
                         ] as const
                       ).map(
                         (group) =>
@@ -2605,16 +2663,20 @@ NEVER produce any Python (.py) code or dependencies.`;
                 <button
                   onClick={handleToggleMicrophone}
                   style={mainVoiceListening || listening ? { transform: `scale(${1 + Math.min(0.18, mainWaveformLevel * 0.18)})` } : undefined}
-                  title={mainVoiceListening ? "Stop Discussion & Convert to Text" : "Start Tamil Voice Discussion"}
+                  title={
+                    continuousMode || mainVoiceListening
+                      ? "Stop Continuous Conversation"
+                      : "Start Continuous Tamil Voice Conversation"
+                  }
                   className={`rounded-full border transition flex items-center justify-center shrink-0 ${
                     isMobileViewport ? "w-11 h-11 p-2.5" : "p-2"
                   } ${
-                    mainVoiceListening || listening
+                    continuousMode || mainVoiceListening || listening
                       ? "bg-rose-500/85 border-rose-300 text-white shadow-[0_0_15px_rgba(244,63,94,0.6)]"
                       : "bg-white/10 border-white/10 hover:bg-white/20 text-slate-200"
                   }`}
                 >
-                  {mainVoiceListening || listening ? (
+                  {continuousMode || mainVoiceListening || listening ? (
                     <Square size={isMobileViewport ? 16 : 14} fill="currentColor" />
                   ) : (
                     <Mic size={isMobileViewport ? 19 : 16} />
@@ -2968,13 +3030,19 @@ NEVER produce any Python (.py) code or dependencies.`;
       {/* Super Admin KEY_ENFORCED Hardware-Bound 24-Char Activation Gate */}
       {licenseState && !licenseState.allowed && (
         <div className="fixed inset-0 z-[70] flex items-center justify-center bg-black/80 backdrop-blur-xl p-4">
-          <div className="w-full max-w-md rounded-2xl bg-slate-950/95 border border-cyan-400/40 p-6 shadow-2xl text-white space-y-4">
+          <div className="w-full max-w-md max-h-[90vh] overflow-y-auto rounded-2xl bg-slate-950/95 border border-cyan-400/40 p-6 shadow-2xl text-white space-y-4">
             <div className="text-sm font-extrabold text-cyan-300">
               Project Angel — 24-Character License Activation Required
             </div>
             <p className="text-xs text-slate-300">
               {licenseState.error || "Enter your single-use 24-character hardware-bound key from Super Admin."}
             </p>
+            <SupportContactCard
+              softwareName="Project Angel"
+              version="2.0.0"
+              whatsappLabel="Chat on WhatsApp for License Renewal"
+              whatsappMessage="Hello, I need to renew my Project Angel license."
+            />
             <div className="text-[11px] font-mono text-slate-400">
               Machine ID: {licenseState.machineId}
             </div>
@@ -3050,6 +3118,7 @@ NEVER produce any Python (.py) code or dependencies.`;
           </div>
         </div>
       )}
+
     </div>
   );
 }

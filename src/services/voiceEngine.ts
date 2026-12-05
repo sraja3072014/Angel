@@ -1,14 +1,23 @@
 import { GoogleGenAI } from "@google/genai";
 import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
-import { loadAngelConfig } from "./cloudBrain";
+import { DEFAULT_GEMINI_MODEL, loadAngelConfig } from "./cloudBrain";
 
 export interface AngelVoiceConfig {
   preferredMic: string;
   vadTimeout: number; // 800 - 2500ms, default 1400
   languageMode: "auto" | "ta-IN" | "en-IN"; // default "auto"
   ttsEngine: "edge" | "multimodal" | "webspeech" | "piper_sapi"; // default "edge"
-  voicePersona: "ta-IN-PallaviNeural" | "ta-IN-ValluvarNeural" | "en-IN-NeerjaNeural" | "en-GB-SoniaNeural" | "en-IN-PrabhatNeural"; // default "ta-IN-PallaviNeural"
+  voicePersona:
+    | "Aoede"
+    | "ta-IN-PallaviNeural"
+    | "Kore"
+    | "en-IN-NeerjaNeural"
+    | "ta-IN-ValluvarNeural"
+    | "Fenrir"
+    | "Puck"
+    | "en-IN-PrabhatNeural"
+    | "en-GB-SoniaNeural"; // default "Aoede"
   voiceGender: "female" | "male"; // default "female"
   volume: number; // 0 - 100, default 85
   speed: number; // 0.5 - 2.0, default 1.0
@@ -20,6 +29,75 @@ export interface AngelVoiceConfig {
   voiceRefName?: string;
 }
 
+export const VOICE_PERSONAS = {
+  Aoede: {
+    voiceId: "Aoede",
+    gender: "female",
+    language: "en-IN",
+    preferredVoiceName: "Aoede",
+    pitch: 1.05,
+    rate: 1.0,
+  },
+  "ta-IN-PallaviNeural": {
+    voiceId: "ta-IN-PallaviNeural",
+    gender: "female",
+    language: "ta-IN",
+    preferredVoiceName: "Pallavi",
+    pitch: 1.2,
+    rate: 0.93,
+  },
+  Kore: {
+    voiceId: "Kore",
+    gender: "female",
+    language: "en-IN",
+    preferredVoiceName: "Kore",
+    pitch: 1.28,
+    rate: 1.12,
+  },
+  "en-IN-NeerjaNeural": {
+    voiceId: "en-IN-NeerjaNeural",
+    gender: "female",
+    language: "en-IN",
+    preferredVoiceName: "Neerja",
+    pitch: 0.88,
+    rate: 0.95,
+  },
+  "ta-IN-ValluvarNeural": {
+    voiceId: "ta-IN-ValluvarNeural",
+    gender: "male",
+    language: "ta-IN",
+    preferredVoiceName: "Valluvar",
+    pitch: 0.85,
+    rate: 0.95,
+  },
+  Fenrir: {
+    voiceId: "Fenrir",
+    gender: "male",
+    language: "en-IN",
+    preferredVoiceName: "Fenrir",
+    pitch: 0.7,
+    rate: 0.9,
+  },
+  Puck: {
+    voiceId: "Puck",
+    gender: "male",
+    language: "en-IN",
+    preferredVoiceName: "Puck",
+    pitch: 1.14,
+    rate: 1.1,
+  },
+  "en-IN-PrabhatNeural": {
+    voiceId: "en-IN-PrabhatNeural",
+    gender: "male",
+    language: "en-IN",
+    preferredVoiceName: "Prabhat",
+    pitch: 0.96,
+    rate: 1.0,
+  },
+} as const;
+
+export type VoicePersonaId = keyof typeof VOICE_PERSONAS;
+
 export const DEFAULT_VOICE_REF_PATH = "/assets/Voice/angel_voice_ref.wav";
 
 export const DEFAULT_VOICE_CONFIG: AngelVoiceConfig = {
@@ -27,7 +105,7 @@ export const DEFAULT_VOICE_CONFIG: AngelVoiceConfig = {
   vadTimeout: 1400,
   languageMode: "auto",
   ttsEngine: "edge",
-  voicePersona: "ta-IN-PallaviNeural",
+  voicePersona: "Aoede",
   voiceGender: "female",
   volume: 85,
   speed: 1.0,
@@ -488,7 +566,9 @@ export class AngelVoiceEngine {
         const hasTamil = /[\u0B80-\u0BFF]/.test(sentence);
         const targetLang = hasTamil || voiceCfg.languageMode === "ta-IN" ? "ta" : "en-IN";
         // Slightly gentler rate for Tamil scripts to preserve natural syllable cadence
-        const rate = hasTamil ? Math.max(0.75, rawRate * 0.94) : rawRate;
+        const persona = VOICE_PERSONAS[voiceCfg.voicePersona as VoicePersonaId];
+        const personaRate = persona?.rate ?? rawRate;
+        const rate = hasTamil ? Math.max(0.75, personaRate * 0.94) : personaRate;
 
         // Prewarm / prefetch subsequent sentence in parallel into disk cache
         if (i + 1 < sentences.length) {
@@ -498,9 +578,8 @@ export class AngelVoiceEngine {
           invoke("synthesize_neural_tts", {
             text: nextSentence,
             lang: nextLang,
-            voice: nextHasTamil
-              ? gender === "male" ? "ta-IN-ValluvarNeural" : "ta-IN-PallaviNeural"
-              : gender === "male" ? "en-IN-PrabhatNeural" : "en-IN-NeerjaNeural",
+            voice: VOICE_PERSONAS[voiceCfg.voicePersona as VoicePersonaId]?.voiceId ??
+              (gender === "male" ? "en-IN-PrabhatNeural" : "en-IN-NeerjaNeural"),
           }).catch(() => {});
         }
 
@@ -533,11 +612,12 @@ export class AngelVoiceEngine {
             console.warn("speak_tamil_native fallback to synthesize_neural_tts:", nativeErr);
             // Fallback: Web Audio / SAPI
             try {
-              const chosenVoice = hasTamil
-                ? gender === "male" ? "ta-IN-ValluvarNeural" : "ta-IN-PallaviNeural"
-                : gender === "male" ? "en-IN-PrabhatNeural" : (voiceCfg.voicePersona || "en-IN-NeerjaNeural");
+              const chosenVoice = VOICE_PERSONAS[voiceCfg.voicePersona as VoicePersonaId]?.voiceId ??
+                (hasTamil
+                  ? gender === "male" ? "ta-IN-ValluvarNeural" : "ta-IN-PallaviNeural"
+                  : gender === "male" ? "en-IN-PrabhatNeural" : "en-IN-NeerjaNeural");
               const ratePercent = Math.round((rate - 1.0) * 100);
-              const pitchHz = voiceCfg.pitch ?? 0;
+              const pitchHz = Math.round(((persona?.pitch ?? voiceCfg.pitch ?? 1) - 1) * 100);
               const base64Audio = await invoke<string>("synthesize_neural_tts", {
                 text: sentence,
                 lang: targetLang,
@@ -643,30 +723,25 @@ export class AngelVoiceEngine {
     window.speechSynthesis.cancel();
 
     const voiceCfg = loadAngelVoiceConfig();
+    const persona = VOICE_PERSONAS[voiceCfg.voicePersona as VoicePersonaId];
     const utter = new SpeechSynthesisUtterance(text);
-    utter.lang = isTamil ? "ta-IN" : "en-IN";
-    const baseRate = Math.max(0.75, Math.min(1.4, voiceCfg.speed ?? 0.98));
+    utter.lang = isTamil ? "ta-IN" : persona?.language ?? "en-IN";
+    const baseRate = persona?.rate ?? Math.max(0.75, Math.min(1.4, voiceCfg.speed ?? 0.98));
     utter.rate = isTamil ? Math.max(0.78, baseRate * 0.94) : baseRate;
-    utter.pitch = Math.max(0.85, Math.min(1.15, 1.0 + (voiceCfg.pitch ?? 0) / 100));
+    utter.pitch = persona?.pitch ?? Math.max(0.7, Math.min(1.28, voiceCfg.pitch ?? 1));
 
     const voices = window.speechSynthesis.getVoices();
-    if (isTamil) {
-      const taVoice = voices.find(
-        (v) =>
-          v.lang.startsWith("ta") ||
-          v.name.toLowerCase().includes("tamil") ||
-          v.name.toLowerCase().includes("pallavi")
-      );
-      if (taVoice) utter.voice = taVoice;
-    } else {
-      const enVoice = voices.find(
-        (v) =>
-          v.lang.startsWith("en-IN") ||
-          v.name.toLowerCase().includes("neerja") ||
-          v.name.toLowerCase().includes("india")
-      );
-      if (enVoice) utter.voice = enVoice;
-    }
+    const preferredName = persona?.preferredVoiceName.toLowerCase();
+    const preferredVoice = voices.find((voice) =>
+      preferredName && voice.name.toLowerCase().includes(preferredName)
+    );
+    const languageVoice = voices.find((voice) =>
+      voice.lang.toLowerCase() === utter.lang.toLowerCase()
+    ) ?? voices.find((voice) =>
+      voice.lang.toLowerCase().startsWith(utter.lang.slice(0, 2).toLowerCase())
+    );
+    const selectedVoice = preferredVoice ?? languageVoice;
+    if (selectedVoice) utter.voice = selectedVoice;
 
     await new Promise<void>((resolve) => {
       utter.onend = () => resolve();
@@ -795,13 +870,13 @@ export class AngelVoiceEngine {
   private async transcribeBlob(blob: Blob, mimeType: string) {
     const cfg = loadAngelConfig();
 
-    // 1. Google Gemini Multimodal Audio (Gemini 2.5 Flash / 2.0 Flash / 2.5 Flash-Lite)
+    // 1. Google Gemini 3+ Multimodal Audio
     if (navigator.onLine && cfg.geminiKey) {
       try {
         const base64Audio = await this.blobToBase64(blob);
         const ai = new GoogleGenAI({ apiKey: cfg.geminiKey });
         const cleanModelName = (m: string) => m.replace(/^(models\/)+/, "").trim();
-        const ladder = ["gemini-2.5-pro", "gemini-2.0-flash", "gemini-1.5-pro", "gemini-1.5-flash"];
+        const ladder = [DEFAULT_GEMINI_MODEL, "gemini-3.5-pro", "gemini-3-pro"];
 
         for (const model of ladder) {
           try {
@@ -888,6 +963,63 @@ export class AngelVoiceEngine {
 }
 
 export const angelVoice = new AngelVoiceEngine();
+
+export async function previewVoicePersona(
+  personaId: string,
+  onStart?: () => void,
+  onEnd?: () => void
+): Promise<void> {
+  const selectedPersonaId = personaId in VOICE_PERSONAS ? personaId as VoicePersonaId : "Aoede";
+  const persona = VOICE_PERSONAS[selectedPersonaId];
+  const current = loadAngelVoiceConfig();
+  saveAngelVoiceConfig({
+    ...current,
+    voicePersona: selectedPersonaId,
+    voiceGender: persona.gender,
+    pitch: persona.pitch,
+    speed: persona.rate,
+  });
+
+  if (!("speechSynthesis" in window)) {
+    throw new Error("Speech synthesis is not available in this WebView.");
+  }
+  angelVoice.stopSpeaking();
+
+  const text = persona.language === "ta-IN"
+    ? "வணக்கம் ராஜா, நான் ஏஞ்சல் ஏஐ. இப்போது என் குரல் தெளிவாகக் கேட்கிறதா?"
+    : "Hello Raja, this is your Angel AI voice preview.";
+  const utterance = new SpeechSynthesisUtterance(text);
+  utterance.lang = persona.language;
+  utterance.rate = persona.rate;
+  utterance.pitch = persona.pitch;
+  utterance.volume = Math.max(0, Math.min(1, (current.volume ?? 85) / 100));
+
+  const voices = window.speechSynthesis.getVoices();
+  const preferredName = persona.preferredVoiceName.toLowerCase();
+  const preferredVoice = voices.find((voice) =>
+    voice.name.toLowerCase().includes(preferredName)
+  );
+  const languageVoice = voices.find((voice) =>
+    voice.lang.toLowerCase() === persona.language.toLowerCase()
+  ) ?? voices.find((voice) =>
+    voice.lang.toLowerCase().startsWith(persona.language.slice(0, 2).toLowerCase())
+  );
+  const selectedVoice = preferredVoice ?? languageVoice;
+  if (selectedVoice) utterance.voice = selectedVoice;
+
+  await new Promise<void>((resolve, reject) => {
+    utterance.onstart = () => onStart?.();
+    utterance.onend = () => {
+      onEnd?.();
+      resolve();
+    };
+    utterance.onerror = (event) => {
+      onEnd?.();
+      reject(new Error(`Speech preview failed: ${event.error}`));
+    };
+    window.speechSynthesis.speak(utterance);
+  });
+}
 
 export async function previewVoiceGender(
   gender: "female" | "male",

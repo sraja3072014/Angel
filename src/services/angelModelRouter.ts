@@ -1,4 +1,9 @@
-import { CloudBrainService, loadAIProviders } from "./cloudBrain";
+import {
+  CloudBrainService,
+  isGemini3OrNewerModel,
+  isGeminiModelName,
+  loadAIProviders,
+} from "./cloudBrain";
 
 export type BrainRouteRole =
   | "main_angel_online"
@@ -128,9 +133,9 @@ export function getAvailableModelsForMode(mode: BrainRouteMode): string[] {
     const isLocal = p.category === "local";
     if ((mode === "offline" && isLocal) || (mode === "online" && p.category === "cloud")) {
       for (const m of p.availableModels || []) {
-        if (m && !m.includes("3.8")) models.add(m);
+        if (m && (!isGeminiModelName(m) || isGemini3OrNewerModel(m))) models.add(m);
       }
-      if (p.defaultModel && !p.defaultModel.includes("3.8")) {
+      if (p.defaultModel && (!isGeminiModelName(p.defaultModel) || isGemini3OrNewerModel(p.defaultModel))) {
         models.add(p.defaultModel);
       }
     }

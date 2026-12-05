@@ -136,14 +136,20 @@ export function ModelRoutingAuditPanel({
                   </div>
 
                   <div className="grid grid-cols-2 gap-1.5">
-                    <select
-                      value={cfg.mode}
-                      onChange={(e) => updateRouteMode(item.key, e.target.value as BrainRouteMode)}
-                      className="px-2 py-1.5 rounded-lg bg-slate-950 border border-white/15 text-slate-200 text-[11px]"
-                    >
-                      <option value="online">Online</option>
-                      <option value="offline">Offline</option>
-                    </select>
+                    {item.key === "main_angel_online" ? (
+                      <div className="px-2 py-1.5 rounded-lg bg-cyan-500/10 border border-cyan-400/30 text-cyan-200 text-[11px] font-semibold flex items-center">
+                        Online Brain Only
+                      </div>
+                    ) : (
+                      <select
+                        value={cfg.mode}
+                        onChange={(e) => updateRouteMode(item.key, e.target.value as BrainRouteMode)}
+                        className="px-2 py-1.5 rounded-lg bg-slate-950 border border-white/15 text-slate-200 text-[11px]"
+                      >
+                        <option value="online">Online</option>
+                        <option value="offline">Offline</option>
+                      </select>
+                    )}
                     <select
                       value={models.includes(cfg.modelName) ? cfg.modelName : "Auto"}
                       onChange={(e) => updateRouteModel(item.key, e.target.value)}
@@ -151,7 +157,7 @@ export function ModelRoutingAuditPanel({
                     >
                       {models.map((m) => (
                         <option key={m} value={m}>
-                          {m === "Auto" ? "Auto (Failover)" : m}
+                          {m === "Auto" ? "Auto (Smart Recommended)" : m}
                         </option>
                       ))}
                     </select>
