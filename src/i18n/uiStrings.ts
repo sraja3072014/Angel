@@ -43,6 +43,13 @@ export interface UiStrings {
     close: string;
     online: string;
     aiDisclaimer: string;
+    heroGreeting: string;
+    askPlaceholder: string;
+    missionControl: string;
+    autoWatchErrors: string;
+    memoryTitle: string;
+    chatTab: string;
+    taskTab: string;
   };
 }
 
@@ -87,6 +94,13 @@ const EN_STRINGS: UiStrings = {
     close: "Close",
     online: "ONLINE",
     aiDisclaimer: "Angel is AI and can make mistakes.",
+    heroGreeting: "Where should we start?",
+    askPlaceholder: "Ask Angel AI",
+    missionControl: "Mission Control",
+    autoWatchErrors: "Auto-Watch Screen Errors",
+    memoryTitle: "Cross-Agent Memory",
+    chatTab: "Chat",
+    taskTab: "Task",
   },
 };
 
@@ -131,6 +145,13 @@ const TA_STRINGS: UiStrings = {
     close: "மூடு",
     online: "இணைப்பில்",
     aiDisclaimer: "ஏஞ்சல் ஒரு AI, தவறுகள் செய்யக்கூடும்.",
+    heroGreeting: "எங்கிருந்து தொடங்கலாம்?",
+    askPlaceholder: "ஏஞ்சல் AI-யிடம் கேளுங்கள்...",
+    missionControl: "மிஷன் கண்ட்ரோல்",
+    autoWatchErrors: "திரை பிழைகளைத் தானாகக் கண்காணி",
+    memoryTitle: "ஏஜென்ட் பகிர்வு நினைவகம்",
+    chatTab: "உரையாடல்",
+    taskTab: "பணி",
   },
 };
 

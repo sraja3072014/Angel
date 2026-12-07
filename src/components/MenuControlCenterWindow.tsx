@@ -50,6 +50,13 @@ import {
 import { useUiStrings, UiLanguage } from "../i18n/uiStrings";
 import { speakText } from "../services/voiceEngine";
 import {
+  clearSharedMemory,
+  deleteSharedMemory,
+  loadSharedMemory,
+  SharedMemoryEntry,
+  upsertSharedMemory,
+} from "../services/sharedMemory";
+import {
   ANYCRAFT_SKILLS,
   AnyCraftToolId,
   isAnyCraftSkillEnabled,
@@ -2223,77 +2230,6 @@ export function MenuControlCenterWindow({
                       </button>
                     </div>
                   </div>
-
-                  {/* TABLE 2: OFFLINE & LOCAL ENGINE */}
-                  <div className="rounded-2xl border border-emerald-400/25 bg-slate-900/50 overflow-hidden">
-                    <div className="px-4 py-2.5 bg-emerald-950/35 border-b border-emerald-400/20 flex items-center justify-between">
-                      <div className="text-xs font-extrabold uppercase tracking-wider text-emerald-300 flex items-center gap-2">
-                        <HardDrive size={14} />
-                        <span>Table 2 • {ui.labels.offlineEngine}</span>
-                      </div>
-                      <span className="text-[10px] font-mono text-emerald-200/80">
-                        Ollama (qwen3.5:4b) • FreeLLMAPI (31415) • Local LM Studio
-                      </span>
-                    </div>
-                    <div className="overflow-x-auto">
-                      <table className="w-full text-left text-xs text-slate-300">
-                        <thead className="bg-black/30 text-[10px] uppercase tracking-wider text-slate-400 border-b border-white/10">
-                          <tr>
-                            <th className="px-3.5 py-2">Local Engine</th>
-                            <th className="px-3.5 py-2">Endpoint / Model</th>
-                            <th className="px-3.5 py-2">Status</th>
-                            <th className="px-3.5 py-2 text-right">Select</th>
-                          </tr>
-                        </thead>
-                        <tbody className="divide-y divide-white/5">
-                          {providers
-                            .filter((p) => p.category === "local")
-                            .map((p) => {
-                              const isSelected = activeProviderId === p.id;
-                              const configured = isProviderConfigured(p);
-                              return (
-                                <tr
-                                  key={p.id}
-                                  onClick={() => handleSelectProvider(p.id)}
-                                  className={`cursor-pointer transition ${
-                                    isSelected ? "bg-emerald-500/15 text-white" : "hover:bg-white/[0.04]"
-                                  }`}
-                                >
-                                  <td className="px-3.5 py-2.5 font-bold">{p.name}</td>
-                                  <td className="px-3.5 py-2.5 font-mono text-[11px] text-emerald-200">
-                                    {p.defaultModel} • {p.endpoint}
-                                  </td>
-                                  <td className="px-3.5 py-2.5">
-                                    <span
-                                      className={`px-2 py-0.5 rounded-full text-[10px] font-mono font-bold border ${
-                                        configured
-                                          ? "bg-emerald-500/20 text-emerald-300 border-emerald-400/40"
-                                          : "bg-slate-800/80 text-slate-400 border-white/10"
-                                      }`}
-                                    >
-                                      {configured ? "Local Ready" : "Standby"}
-                                    </span>
-                                  </td>
-                                  <td className="px-3.5 py-2.5 text-right">
-                                    {isSelected ? (
-                                      <span className="inline-flex items-center gap-1 px-2.5 py-0.5 rounded-full bg-emerald-400 text-slate-950 font-bold text-[10px]">
-                                        <Check size={10} strokeWidth={3} /> Active
-                                      </span>
-                                    ) : (
-                                      <span className="px-2.5 py-0.5 rounded-full border border-white/15 text-[10px] text-slate-400">
-                                        Use
-                                      </span>
-                                    )}
-                                  </td>
-                                </tr>
-                              );
-                            })}
-                        </tbody>
-                      </table>
-                    </div>
-                  </div>
-
-
 
                   {/* 2. DYNAMIC [PROVIDER] CONFIGURATION SECTION (ABOVE Model Dropdown) */}
                   <div className="p-5 rounded-2xl bg-slate-950/80 border border-cyan-400/30 backdrop-blur-xl space-y-4 shadow-xl">
@@ -4481,6 +4417,85 @@ export function MenuControlCenterWindow({
             {/* 6. AI LEARNING & MEMORY TAB */}
             {((activeTab === "settings_support" && settingsSubTab === "memory") || activeTab === "memory") && (
               <div className="space-y-6 max-w-3xl">
+                {/* SHARED CROSS-AGENT MEMORY VIEWER / EDITOR */}
+                {(() => {
+                  const sharedItems: SharedMemoryEntry[] = loadSharedMemory();
+                  return (
+                    <div className="p-4 rounded-2xl bg-cyan-950/25 border border-cyan-400/30 space-y-3">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <div>
+                          <h3 className="text-sm font-bold text-white flex items-center gap-2">
+                            <Database size={15} className="text-cyan-400" />
+                            <span>{ui.labels.memoryTitle}</span>
+                          </h3>
+                          <p className="text-[11px] text-slate-400">
+                            Shared across Main Angel Chat, Coding Sub-Agent, Screen Vision, and AnyCraft 3D Studio.
+                          </p>
+                        </div>
+                        <div className="flex items-center gap-2">
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const key = window.prompt("Memory label (e.g. Active Project):");
+                              const val = key ? window.prompt("Memory value:") : null;
+                              if (key && val) {
+                                upsertSharedMemory("preference", key, val);
+                                showToast("Shared cross-agent memory saved!");
+                              }
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-[11px] font-bold text-cyan-100"
+                          >
+                            + Add Fact
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              clearSharedMemory();
+                              showToast("Cross-agent memory cleared.");
+                            }}
+                            className="px-2.5 py-1 rounded-lg bg-rose-500/15 hover:bg-rose-500/25 border border-rose-400/35 text-[11px] font-bold text-rose-200"
+                          >
+                            Clear All
+                          </button>
+                        </div>
+                      </div>
+                      <div className="space-y-1.5 max-h-48 overflow-y-auto">
+                        {sharedItems.length === 0 ? (
+                          <div className="text-xs text-slate-400">
+                            No cross-agent memories saved yet. Preferences and active projects will appear automatically.
+                          </div>
+                        ) : (
+                          sharedItems.map((item) => (
+                            <div
+                              key={item.id}
+                              className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-black/40 border border-white/10 text-xs"
+                            >
+                              <div className="min-w-0 flex-1">
+                                <span className="px-1.5 py-0.5 mr-2 rounded bg-cyan-500/15 text-[10px] font-mono text-cyan-300 uppercase">
+                                  {item.scope}
+                                </span>
+                                <span className="font-bold text-white">{item.key}:</span>{" "}
+                                <span className="text-slate-300">{item.value}</span>
+                              </div>
+                              <button
+                                type="button"
+                                onClick={() => {
+                                  deleteSharedMemory(item.id);
+                                  showToast("Memory entry removed.");
+                                }}
+                                className="text-slate-500 hover:text-rose-400"
+                                title="Delete memory"
+                              >
+                                <Trash2 size={13} />
+                              </button>
+                            </div>
+                          ))
+                        )}
+                      </div>
+                    </div>
+                  );
+                })()}
+
                 <div>
                   <h2 className="text-lg font-bold text-white flex items-center gap-2">
                     <Database size={18} className="text-cyan-400" />

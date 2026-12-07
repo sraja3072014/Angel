@@ -8,6 +8,7 @@ interface HoloEarthProps {
   speaking: boolean;
   listening: boolean;
   theme?: Core3DTheme;
+  compact?: boolean;
 }
 
 interface WeatherData {
@@ -17,7 +18,7 @@ interface WeatherData {
   condition: string;
 }
 
-export function HoloEarthStage({ speaking, listening, theme: propTheme }: HoloEarthProps) {
+export function HoloEarthStage({ speaking, listening, theme: propTheme, compact = false }: HoloEarthProps) {
   const containerRef = useRef<HTMLDivElement>(null);
   const mountRef = useRef<HTMLDivElement>(null);
   const stateRef = useRef({ speaking, listening });
@@ -746,8 +747,10 @@ export function HoloEarthStage({ speaking, listening, theme: propTheme }: HoloEa
       ref={containerRef}
       className="relative w-full h-full flex flex-col items-center justify-center overflow-hidden select-none"
     >
-      {/* Live Core Telemetry & Weather Overlay Glass Pill */}
-      <div className="absolute top-3 left-4 z-20 flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-slate-950/75 border border-cyan-400/30 backdrop-blur-md text-white shadow-lg pointer-events-auto">
+      {!compact && (
+        <>
+          {/* Live Core Telemetry & Weather Overlay Glass Pill */}
+          <div className="absolute top-3 left-4 z-20 flex items-center gap-2 px-3.5 py-1.5 rounded-xl bg-slate-950/75 border border-cyan-400/30 backdrop-blur-md text-white shadow-lg pointer-events-auto">
         {activeTheme === "quantum_gyro" && (
           <>
             <Atom size={15} className="text-cyan-400 animate-spin shrink-0" style={{ animationDuration: "8s" }} />
@@ -811,7 +814,7 @@ export function HoloEarthStage({ speaking, listening, theme: propTheme }: HoloEa
 
       {/* Radial Glow Behind 3D Core */}
       <div
-        className={`absolute w-[500px] h-[500px] rounded-full blur-3xl transition-all duration-700 pointer-events-none ${
+        className={`absolute ${compact ? "w-[190px] h-[190px]" : "w-[500px] h-[500px]"} rounded-full blur-3xl transition-all duration-700 pointer-events-none ${
           speaking
             ? "bg-emerald-500/25 scale-125"
             : listening
@@ -825,6 +828,8 @@ export function HoloEarthStage({ speaking, listening, theme: propTheme }: HoloEa
             : "bg-cyan-500/15 scale-100"
         }`}
       />
+      </>
+      )}
 
       {/* Canvas */}
       <div ref={mountRef} className="w-full h-full flex items-center justify-center pointer-events-none z-10" />

@@ -33,6 +33,9 @@ import {
   Send,
   Square,
   Satellite,
+  Menu,
+  Layers,
+  ShieldAlert,
   Users,
   Wrench,
   Settings,
@@ -96,6 +99,8 @@ import {
   detectImageMonochrome,
   runAnyCraftTool,
 } from "./services/anycraftStudio";
+import { MissionControlDrawer, RecentActivityItem } from "./components/MissionControlDrawer";
+import { formatSharedMemoryPrompt, recordContextFromPrompt } from "./services/sharedMemory";
 import type { VisionFixResult } from "./components/VisionFixHUD";
 const VisionFixHUD = lazy(() =>
   import("./components/VisionFixHUD").then((m) => ({ default: m.VisionFixHUD }))
@@ -615,6 +620,7 @@ export default function App() {
     const isPhoto = toolId !== "anycraft-poster";
 
     setPendingAnyCraftSuggestion(null);
+    recordContextFromPrompt("studio", promptText);
     setCreativeStudio({
       active: true,
       kind: isPhoto ? "photo" : "flex",
@@ -1038,7 +1044,16 @@ export default function App() {
   }, []);
 
   // AI Model Ladder Selector (Live Verified Models Only)
-  const [ui] = useUiStrings();
+  const [ui, uiLang, setUiLang] = useUiStrings();
+  const [showMissionControl, setShowMissionControl] = useState(false);
+  const [autoWatchScreenErrors, setAutoWatchScreenErrors] = useState<boolean>(
+    () => localStorage.getItem("angel_auto_watch_errors") === "true"
+  );
+  useEffect(() => {
+    try {
+      localStorage.setItem("angel_auto_watch_errors", String(autoWatchScreenErrors));
+    } catch {}
+  }, [autoWatchScreenErrors]);
   const [verifiedModels, setVerifiedModels] = useState<VerifiedDashboardModel[]>(() =>
     getVerifiedDashboardModels()
   );
@@ -1342,6 +1357,47 @@ export default function App() {
     };
   }, [isProcessing, mainVoiceListening, speaking, voiceMuted, wellnessMins]);
 
+  // Proactive Screen Error Watcher (Desktop idle check only)
+  const lastScreenAlertRef = useRef<number>(0);
+  useEffect(() => {
+    if (isMobileViewport || !autoWatchScreenErrors) return;
+    const timer = window.setInterval(async () => {
+      const isIdle =
+        !isProcessing &&
+        !mainVoiceListening &&
+        !speaking &&
+        !voiceRef.current?.isCurrentlySpeaking();
+      if (!isIdle) return;
+      if (Date.now() - lastScreenAlertRef.current < 120_000) return;
+      try {
+        const b64 = await invoke<string>("capture_screen_base64");
+        if (!b64) return;
+        const check = await brain.askGemini(
+          "Inspect this screen ONLY for visible compiler, terminal, or runtime error dialogs. If there is NO clear error dialog, reply ONLY with: OK. If there is a clear error, summarize it in 1 short Tamil sentence.",
+          { screenBase64: b64, skipCache: true }
+        );
+        const trimmed = (check || "").trim();
+        if (trimmed && !/^ok\b/i.test(trimmed)) {
+          lastScreenAlertRef.current = Date.now();
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `assistant_watch_${Date.now()}`,
+              role: "assistant",
+              text: `⚠️ Screen Error Watcher: ${trimmed}`,
+              actionExecuted: "Auto-Watch Screen Errors",
+              timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+            },
+          ]);
+          if (!voiceMuted) {
+            voiceRef.current?.speak(trimmed, () => setSpeaking(true), () => setSpeaking(false));
+          }
+        }
+      } catch {}
+    }, 45_000);
+    return () => window.clearInterval(timer);
+  }, [autoWatchScreenErrors, isMobileViewport, isProcessing, mainVoiceListening, speaking, voiceMuted]);
+
   // Send Message Handler
   const handleSendMessage = async (textToSend?: string, screenB64?: string) => {
     const pendingAttachment = attachedFile;
@@ -1430,10 +1486,12 @@ export default function App() {
       setMessages((prev) => [...prev, visionUserMsg]);
       setIsProcessing(true);
       try {
+        recordContextFromPrompt("vision", prompt);
+        const memCtx = formatSharedMemoryPrompt();
         const b64 = screenB64 || (await invoke<string>("capture_screen_base64"));
         const visionPrompt = isCursorVision
-          ? `${prompt}\n\n[Cursor Focus Instruction: Focus specifically on the UI element, text, error, or content directly under or around the mouse cursor on the captured screen and explain it clearly.]`
-          : prompt;
+          ? `${memCtx ? `${memCtx}\n\n` : ""}${prompt}\n\n[Cursor Focus Instruction: Focus specifically on the UI element, text, error, or content directly under or around the mouse cursor on the captured screen and explain it clearly.]`
+          : `${memCtx ? `${memCtx}\n\n` : ""}${prompt}`;
         const analysis = await brain.askGemini(visionPrompt, { screenBase64: b64, skipCache: true });
         setVisionHudResult({ prompt, answer: analysis, timestamp: formattedTime });
         setMessages((prev) => [
@@ -2552,7 +2610,13 @@ NEVER produce any Python (.py) code or dependencies.`;
         );
       };
 
-      const queryPromise = brain.askGemini(prompt, {
+      const isCodingQuery =
+        /கோடு\s*எழுது|fix\s*code\s*error|\b(write\s*code|fix\s*(?:this\s*)?code|debug\s*code)\b/i.test(prompt);
+      recordContextFromPrompt(isCodingQuery ? "coding" : "chat", prompt);
+      const sharedMemBlock = formatSharedMemoryPrompt();
+      const promptWithMemory = sharedMemBlock ? `${sharedMemBlock}\n\n${prompt}` : prompt;
+
+      const queryPromise = brain.askGemini(promptWithMemory, {
         screenBase64: screenB64,
         onChunk: (chunk) => {
           latestChunk = chunk;
@@ -2757,15 +2821,7 @@ NEVER produce any Python (.py) code or dependencies.`;
           : "bg-[#030508] text-white"
       }`}
     >
-      {/* 1. AMBIENT 3D SATELLITE EARTH BACKGROUND LAYER (Paused in Local Eco Mode & Mobile) */}
-      {!ecoMode && !isMobileViewport && (
-        <div
-          className="fixed inset-0 z-0 pointer-events-none overflow-hidden transition-opacity duration-300"
-          style={{ opacity: earthOpacity }}
-        >
-          <HoloEarthStage speaking={speaking} listening={listening} />
-        </div>
-      )}
+      {/* 1. COMPACT AMBIENT GLOBE IS POSITIONED IN HERO GREETING ABOVE */}
 
       {/* 2. LEFT COLLAPSIBLE SIDEBAR (Desktop only) */}
       {!isMobileViewport && (
@@ -2801,13 +2857,48 @@ NEVER produce any Python (.py) code or dependencies.`;
           }}
           className="h-14 px-4 bg-slate-950/40 border-b border-white/10 backdrop-blur-xl flex items-center justify-between shrink-0 select-none cursor-default"
         >
-          {/* Top-Left Transparent Clock & Weather Widget (Koduvai, IST) */}
+          {/* Top-Left Menu Drawer (Mobile) + Transparent Clock & Weather Widget (Koduvai, IST) */}
           <div className="flex items-center gap-2">
+            {isMobileViewport && (
+              <button
+                type="button"
+                onClick={() => setActiveModal({ type: "menu", tab: "general" })}
+                title="Open Menu"
+                className="p-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 transition"
+              >
+                <Menu size={18} />
+              </button>
+            )}
             <AngelTopLeftWeatherClock location="Koduvai, Tamil Nadu" />
           </div>
 
           {/* Right actions (Clean & Uncluttered Core Session/Window Controls) */}
           <div className="flex items-center gap-2">
+            {/* One-Click Full Tamil / English UI Language Toggle */}
+            <button
+              type="button"
+              onClick={() => setUiLang(uiLang === "en" ? "ta" : "en")}
+              title={ui.labels.uiLanguage}
+              className="px-2.5 py-1 rounded-full bg-white/5 hover:bg-white/10 border border-white/15 text-[11px] font-bold text-cyan-200 transition cursor-pointer"
+            >
+              {uiLang === "en" ? "தமிழ்" : "EN"}
+            </button>
+
+            {/* Mission Control Quick Drawer Toggle */}
+            <button
+              type="button"
+              onClick={() => setShowMissionControl((prev) => !prev)}
+              title={ui.labels.missionControl}
+              className={`px-2.5 py-1.5 rounded-full border text-xs font-semibold flex items-center gap-1.5 transition cursor-pointer ${
+                showMissionControl
+                  ? "bg-cyan-500/20 border-cyan-400/50 text-cyan-200"
+                  : "bg-white/5 hover:bg-white/10 border-white/10 text-slate-200"
+              }`}
+            >
+              <Layers size={13} className="text-cyan-400" />
+              <span className="hidden sm:inline">{ui.labels.missionControl}</span>
+            </button>
+
             {/* Get App Companion Button (Desktop only) */}
             {!isMobileViewport && (
               <button
@@ -3183,11 +3274,19 @@ NEVER produce any Python (.py) code or dependencies.`;
             </div>
           ) : (
             <>
-              {/* CASE A: No messages yet -> Clean Hero Greeting */}
+              {/* CASE A: No messages yet -> Compact Hero Globe + Clean Greeting */}
               {messages.length === 0 ? (
-                <div className="flex-1 flex flex-col items-center justify-end px-4 pb-5 sm:pb-7 text-center max-w-2xl mx-auto">
+                <div className="flex-1 flex flex-col items-center justify-end px-4 pb-5 sm:pb-7 text-center max-w-2xl mx-auto gap-3">
+                  {!ecoMode && (
+                    <div
+                      className="w-[195px] h-[195px] rounded-full overflow-hidden pointer-events-none opacity-75 flex items-center justify-center"
+                      style={{ opacity: Math.min(0.75, earthOpacity || 0.75) }}
+                    >
+                      <HoloEarthStage speaking={speaking} listening={listening} compact />
+                    </div>
+                  )}
                   <h1 className="text-3xl sm:text-4xl font-extrabold tracking-tight text-white drop-shadow-md">
-                    Where should we start?
+                    {ui.labels.heroGreeting}
                   </h1>
                 </div>
               ) : (
@@ -3257,7 +3356,7 @@ NEVER produce any Python (.py) code or dependencies.`;
                     ? "இப்போது பேசுங்கள் / Speak now..."
                     : mainVoiceState === "Converting to Text"
                     ? "Converting to Text..."
-                    : "Ask Angel AI"
+                    : ui.labels.askPlaceholder
                 }
                 value={mainVoiceListening ? mainVoiceTranscript || input : input}
                 onChange={(e) => {
@@ -3403,6 +3502,20 @@ NEVER produce any Python (.py) code or dependencies.`;
                   >
                     <Eye size={16} />
                   </button>
+                  {!isMobileViewport && (
+                    <button
+                      type="button"
+                      onClick={() => setAutoWatchScreenErrors((prev) => !prev)}
+                      title={ui.labels.autoWatchErrors}
+                      className={`p-2 rounded-full transition ${
+                        autoWatchScreenErrors
+                          ? "bg-amber-500/20 text-amber-300 border border-amber-400/40"
+                          : "hover:bg-white/10 text-slate-400 hover:text-amber-300"
+                      }`}
+                    >
+                      <ShieldAlert size={15} />
+                    </button>
+                  )}
                 </div>
 
                 <div className="flex items-center gap-2">
@@ -3533,7 +3646,7 @@ NEVER produce any Python (.py) code or dependencies.`;
                   }`}
                 >
                   <MessageSquare size={13} />
-                  <span>Chat</span>
+                  <span>{ui.labels.chatTab}</span>
                 </button>
                 <button
                   onClick={() => setWorkspaceMode("task")}
@@ -3544,7 +3657,7 @@ NEVER produce any Python (.py) code or dependencies.`;
                   }`}
                 >
                   <Cpu size={13} />
-                  <span>Task</span>
+                  <span>{ui.labels.taskTab}</span>
                   {workspaceMode === "task" && (
                     <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-ping" />
                   )}
@@ -3942,6 +4055,25 @@ NEVER produce any Python (.py) code or dependencies.`;
         </div>
       )}
 
+      <MissionControlDrawer
+        open={showMissionControl}
+        onClose={() => setShowMissionControl(false)}
+        title={ui.labels.missionControl}
+        onRunTaskPrompt={(p) => handleSendMessage(p)}
+        recentActivities={messages
+          .filter((m) => m.role === "assistant" && (m.generatedImageUrl || /```/.test(m.text)))
+          .slice(-8)
+          .reverse()
+          .map(
+            (m): RecentActivityItem => ({
+              id: m.id,
+              kind: m.generatedImageUrl ? "image" : "code",
+              title: m.actionExecuted || (m.generatedImageUrl ? "Studio Image" : "Code Snippet"),
+              preview: m.generatedImageUrl || m.text.slice(0, 220),
+              timestamp: m.timestamp,
+            })
+          )}
+      />
     </div>
   );
 }
