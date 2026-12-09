@@ -1,6 +1,7 @@
 pub mod aegis_av;
 pub mod angel_brain_guard;
 pub mod angel_coding_tools;
+#[cfg(not(target_os = "android"))]
 pub mod companion_avatar;
 pub mod os_automation;
 pub mod os_control;
@@ -2326,6 +2327,7 @@ pub fn run() {
 
             // 3.2 Initialize Phase 1 Desktop Companion Avatar (angel-pet) & 3D Desktop Companion (companion_avatar)
             phase1_companion::init_phase1_companion(app_handle.clone());
+            #[cfg(not(target_os = "android"))]
             companion_avatar::init_companion_avatar(app_handle.clone());
 
             // 4. Background Pre-warm Voice Cache for Sub-10ms Instant Audio
@@ -2439,8 +2441,11 @@ pub fn run() {
                                 prompt_ta: "இந்த ஃபைலோட பேக்ரவுண்ட் ரிமூவ் பண்ணட்டுமா, இல்ல Grace Church App-ல ஏத்தட்டுமா?".to_string(),
                             },
                         );
-                    } else if window.label() == "companion_avatar" {
-                        let _ = window.emit("angel-companion-file-drop", path_strings);
+                    } else {
+                        #[cfg(not(target_os = "android"))]
+                        if window.label() == "companion_avatar" {
+                            let _ = window.emit("angel-companion-file-drop", path_strings);
+                        }
                     }
                 }
                 _ => {}

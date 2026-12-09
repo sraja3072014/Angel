@@ -1288,6 +1288,9 @@ export default function App() {
         setInput((prev) => (prev.trim() === draftToClear ? "" : prev));
       }
     },
+    onVoiceError: (errMsg) => {
+      setMicErrorMessage(errMsg);
+    },
     onTranscriptFinalized: (finalText) => {
       const cleanNew = finalText.trim();
       if (cleanNew) {
@@ -1313,6 +1316,43 @@ export default function App() {
         } else {
           rearmAfterTts();
         }
+      }
+    },
+    onVoiceDirectResponse: (transcript, reply) => {
+      const cleanUser = transcript.trim();
+      const cleanReply = reply
+        .replace(/பிற்பகல்/g, "மதியம்")
+        .replace(/நள்ளிரவு/g, "இரவு")
+        .replace(/(இரவு|மாலை|மதியம்|காலை)\s+(காலை|மதியம்|மாலை|இரவு|நள்ளிரவு|அதிகாலை|பிற்பகல்)/g, "$1")
+        .trim();
+      if (!cleanUser) return;
+      // Route action/studio/vision voice commands through handleSendMessage so tools still execute
+      const looksLikeActionCmd =
+        /ஸ்கிரீன்|திரையை|பிளக்ஸ்|போஸ்டர்|கலர்\s*போட்டோ|4k|whatsapp|வால்யூம்|பிரைட்னஸ்|சினிமா|\b(screen|colorize|poster|whatsapp|volume|brightness|youtube|open)\b/i.test(
+          cleanUser
+        );
+      if (looksLikeActionCmd || !cleanReply) {
+        const sendPromise = handleSendMessageRef.current?.(cleanUser);
+        if (sendPromise) {
+          void sendPromise.then(rearmAfterTts, rearmAfterTts);
+        } else {
+          rearmAfterTts();
+        }
+        return;
+      }
+
+      const ts = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+      lastVoiceDraftRef.current = "";
+      setMessages((prev) => [
+        ...prev,
+        { id: `user_v_${Date.now()}`, role: "user", text: cleanUser, timestamp: ts },
+        { id: `assistant_v_${Date.now() + 1}`, role: "assistant", text: cleanReply, timestamp: ts },
+      ]);
+      if (!voiceMuted) {
+        voiceRef.current?.speak(cleanReply, () => setSpeaking(true), () => {
+          setSpeaking(false);
+          rearmAfterTts();
+        });
       }
     },
   });
@@ -2855,7 +2895,7 @@ NEVER produce any Python (.py) code or dependencies.`;
               } catch {}
             }
           }}
-          className="h-14 px-4 bg-slate-950/40 border-b border-white/10 backdrop-blur-xl flex items-center justify-between shrink-0 select-none cursor-default"
+          className="min-h-14 pt-[max(env(safe-area-inset-top),28px)] md:pt-0 md:h-14 pb-2 md:pb-0 px-4 bg-slate-950/40 border-b border-white/10 backdrop-blur-xl flex items-center justify-between shrink-0 select-none cursor-default"
         >
           {/* Top-Left Menu Drawer (Mobile) + Transparent Clock & Weather Widget (Koduvai, IST) */}
           <div className="flex items-center gap-2">
@@ -3318,6 +3358,33 @@ NEVER produce any Python (.py) code or dependencies.`;
             }`}
           >
             {isMobileViewport && creativeStudio?.active && renderCreativeStudioPanel()}
+            {(mainVoiceListening || mainVoiceState === "Converting to Text" || micErrorMessage) && (
+              <div className="flex flex-wrap items-center justify-center gap-2">
+                {(mainVoiceListening || mainVoiceState === "Converting to Text") && (
+                  <div className="px-3 py-1 rounded-full bg-cyan-950/80 border border-cyan-400/40 text-[11px] font-semibold text-cyan-200 flex items-center gap-1.5 shadow">
+                    <span className="w-2 h-2 rounded-full bg-rose-400 animate-ping" />
+                    <span>
+                      {mainVoiceState === "Converting to Text"
+                        ? "Converting speech to text..."
+                        : "Listening... Tap Stop when done"}
+                    </span>
+                  </div>
+                )}
+                {micErrorMessage && (
+                  <div className="px-3 py-1 rounded-full bg-rose-950/85 border border-rose-400/50 text-[11px] font-semibold text-rose-200 flex items-center gap-1.5 shadow">
+                    <AlertTriangle size={12} className="text-rose-400 shrink-0" />
+                    <span className="max-w-[260px] sm:max-w-md truncate">{micErrorMessage}</span>
+                    <button
+                      type="button"
+                      onClick={() => setMicErrorMessage(null)}
+                      className="text-rose-300 hover:text-white"
+                    >
+                      <X size={12} />
+                    </button>
+                  </div>
+                )}
+              </div>
+            )}
             {/* CLEAN MINIMAL PROMPT BOX (Compact when docked) */}
             <div
               className={`rounded-3xl bg-white/[0.04] border border-white/15 backdrop-blur-2xl shadow-[0_8px_40px_rgba(0,0,0,0.65)] flex flex-col relative transition-all duration-200 ${

@@ -2,6 +2,7 @@ import { GoogleGenAI } from "@google/genai";
 import { invoke } from "@tauri-apps/api/core";
 import { emit } from "@tauri-apps/api/event";
 import { DEFAULT_GEMINI_MODEL, loadAngelConfig } from "./cloudBrain";
+import { canUseNativeAndroidTts, speakWithCapacitorTts, stopCapacitorTts } from "./ttsService";
 
 export interface AngelVoiceConfig {
   preferredMic: string;
@@ -219,6 +220,7 @@ export class AngelVoiceEngine {
         window.speechSynthesis.cancel();
       } catch {}
     }
+    void stopCapacitorTts();
   }
 
   private initSpeechRecognition() {
@@ -612,7 +614,21 @@ export class AngelVoiceEngine {
           }
         }
 
-        // 1. Guaranteed Audible Speech via Native Windows Media Player (<15ms from disk cache)
+        // 1. Native Android / Mobile TTS via @capacitor-community/text-to-speech when WebView lacks desktop SAPI/speechSynthesis
+        if (!spokeViaClone && canUseNativeAndroidTts()) {
+          const nativeMobileSpoke = await speakWithCapacitorTts({
+            text: sentence,
+            lang: hasTamil ? "ta-IN" : "en-IN",
+            rate,
+            pitch: persona?.pitch ?? voiceCfg.pitch ?? 1.0,
+            volume: vol / 100,
+          });
+          if (nativeMobileSpoke) {
+            spokeViaClone = true;
+          }
+        }
+
+        // 2. Guaranteed Audible Speech via Native Windows Media Player (<15ms from disk cache)
         if (!spokeViaClone) {
           try {
             await invoke<string>("speak_tamil_native", {
@@ -733,7 +749,18 @@ export class AngelVoiceEngine {
   }
 
   private async speakWebSpeech(text: string, isTamil: boolean): Promise<void> {
-    if (!("speechSynthesis" in window)) return;
+    if (!("speechSynthesis" in window)) {
+      const voiceCfg = loadAngelVoiceConfig();
+      const persona = VOICE_PERSONAS[voiceCfg.voicePersona as VoicePersonaId];
+      await speakWithCapacitorTts({
+        text,
+        lang: isTamil ? "ta-IN" : persona?.language ?? "en-IN",
+        rate: persona?.rate ?? voiceCfg.speed ?? 1.0,
+        pitch: persona?.pitch ?? voiceCfg.pitch ?? 1.0,
+        volume: Math.max(0.1, Math.min(1, (voiceCfg.volume ?? 85) / 100)),
+      });
+      return;
+    }
     window.speechSynthesis.cancel();
 
     const voiceCfg = loadAngelVoiceConfig();
@@ -994,14 +1021,32 @@ export async function previewVoicePersona(
     speed: persona.rate,
   });
 
+  const text = persona.language === "ta-IN"
+    ? "வணக்கம் ராஜா, நான் ஏஞ்சல் ஏஐ. இப்போது என் குரல் தெளிவாகக் கேட்கிறதா?"
+    : "Hello Raja, this is your Angel AI voice preview.";
+
+  if (canUseNativeAndroidTts()) {
+    angelVoice.stopSpeaking();
+    const ok = await speakWithCapacitorTts({
+      text,
+      lang: persona.language,
+      rate: persona.rate,
+      pitch: persona.pitch,
+      volume: Math.max(0.1, Math.min(1, (current.volume ?? 85) / 100)),
+      onStart,
+      onEnd,
+    });
+    if (ok) return;
+    if (!("speechSynthesis" in window)) {
+      throw new Error("Native Android TextToSpeech is unavailable on this device.");
+    }
+  }
+
   if (!("speechSynthesis" in window)) {
     throw new Error("Speech synthesis is not available in this WebView.");
   }
   angelVoice.stopSpeaking();
 
-  const text = persona.language === "ta-IN"
-    ? "வணக்கம் ராஜா, நான் ஏஞ்சல் ஏஐ. இப்போது என் குரல் தெளிவாகக் கேட்கிறதா?"
-    : "Hello Raja, this is your Angel AI voice preview.";
   const utterance = new SpeechSynthesisUtterance(text);
   utterance.lang = persona.language;
   utterance.rate = persona.rate;

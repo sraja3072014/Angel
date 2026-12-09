@@ -68,12 +68,16 @@ class RootErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState
 
 // Check window query params to mount either full dashboard, standalone Co-Pilot popup, Desktop Pet Avatar, or Studio Windows
 const search = typeof window !== "undefined" ? window.location.search : "";
-const isAnyCraftMode = search.includes("mode=studio_anycraft");
-const isMotionStudioMode = search.includes("mode=studio_motion");
-const isThreeDStudioMode = search.includes("mode=studio_threed");
-const isCompanionAvatarMode = search.includes("mode=companion_avatar");
-const isPetAvatarMode = search.includes("mode=angel_pet");
-const isCopilotMode = search.includes("mode=copilot_popup") || search.includes("mode=cursor_orb");
+const isMobileOrAndroidEnv =
+  (typeof navigator !== "undefined" && /Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent)) ||
+  (typeof window !== "undefined" && window.innerWidth < 768);
+const isAnyCraftMode = !isMobileOrAndroidEnv && search.includes("mode=studio_anycraft");
+const isMotionStudioMode = !isMobileOrAndroidEnv && search.includes("mode=studio_motion");
+const isThreeDStudioMode = !isMobileOrAndroidEnv && search.includes("mode=studio_threed");
+const isCompanionAvatarMode = !isMobileOrAndroidEnv && search.includes("mode=companion_avatar");
+const isPetAvatarMode = !isMobileOrAndroidEnv && search.includes("mode=angel_pet");
+const isCopilotMode =
+  !isMobileOrAndroidEnv && (search.includes("mode=copilot_popup") || search.includes("mode=cursor_orb"));
 
 ReactDOM.createRoot(document.getElementById("root") as HTMLElement).render(
   <React.StrictMode>

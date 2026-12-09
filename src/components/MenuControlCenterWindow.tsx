@@ -1514,7 +1514,7 @@ export function MenuControlCenterWindow({
         {/* Custom Glass Titlebar */}
         <div
           data-tauri-drag-region
-          className="flex items-center justify-between gap-3 px-4 py-3 w-full overflow-hidden bg-slate-900/90 border-b border-cyan-400/30 shrink-0 select-none"
+          className="flex items-center justify-between gap-2 sm:gap-3 px-3 sm:px-4 pb-2.5 pt-[max(env(safe-area-inset-top),28px)] md:py-3 w-full overflow-hidden bg-slate-900/90 border-b border-cyan-400/30 shrink-0 select-none"
         >
           <div className="min-w-0 flex-1 flex items-center gap-3 truncate">
             <div className="p-1.5 rounded-lg bg-cyan-500/20 border border-cyan-400/40 text-cyan-300 shrink-0">
@@ -1554,12 +1554,12 @@ export function MenuControlCenterWindow({
           </div>
         )}
 
-        {/* Body Container: Left Vertical Sidebar + Right Detail Pane */}
-        <div className="flex-1 flex overflow-hidden">
-          {/* Left Navigation Sidebar (w-64) */}
-          <aside className="w-64 border-r border-cyan-400/20 bg-slate-950/60 flex flex-col justify-between shrink-0 select-none">
-            <div className="p-3 overflow-y-auto space-y-1">
-              <div className="px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
+        {/* Body Container: Top Horizontal Pill Bar on Mobile / Left Vertical Sidebar on Desktop + Right Detail Pane */}
+        <div className="flex-1 flex flex-col md:flex-row overflow-hidden">
+          {/* Navigation Sidebar (Horizontal scroll pills on <768px, w-64 vertical on >=768px) */}
+          <aside className="w-full md:w-64 border-b md:border-b-0 md:border-r border-cyan-400/20 bg-slate-950/60 flex flex-col justify-between shrink-0 select-none">
+            <div className="p-2 md:p-3 overflow-x-auto md:overflow-x-visible md:overflow-y-auto flex flex-row md:flex-col gap-1.5 md:gap-1 md:space-y-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+              <div className="hidden md:block px-3 py-1.5 text-[10px] font-bold uppercase tracking-wider text-slate-400">
                 Navigation Modules
               </div>
               {navItems.map((item) => {
@@ -1569,14 +1569,14 @@ export function MenuControlCenterWindow({
                   <button
                     key={item.id}
                     onClick={() => setActiveTab(item.id)}
-                    className={`w-full flex items-center gap-3 px-3 py-2.5 rounded-xl text-xs font-semibold transition text-left ${
+                    className={`shrink-0 md:w-full flex items-center gap-2 md:gap-3 px-3 py-1.5 md:py-2.5 rounded-full md:rounded-xl text-xs font-semibold transition text-left whitespace-nowrap ${
                       isActive
                         ? "bg-gradient-to-r from-cyan-500/20 to-indigo-500/10 border border-cyan-400/50 text-cyan-200 shadow-[0_0_12px_rgba(0,240,255,0.2)]"
-                        : "text-slate-300 hover:text-white hover:bg-white/5 border border-transparent"
+                        : "text-slate-300 hover:text-white hover:bg-white/5 border border-white/10 md:border-transparent"
                     }`}
                   >
                     <IconComponent
-                      size={16}
+                      size={15}
                       className={isActive ? "text-cyan-400 shrink-0" : "text-slate-400 shrink-0"}
                     />
                     <span className="truncate">{item.label}</span>
@@ -1585,8 +1585,8 @@ export function MenuControlCenterWindow({
               })}
             </div>
 
-            {/* Sidebar Bottom Status Badge */}
-            <div className="p-3 border-t border-cyan-400/20 bg-slate-900/50">
+            {/* Sidebar Bottom Status Badge (Desktop only) */}
+            <div className="hidden md:block p-3 border-t border-cyan-400/20 bg-slate-900/50">
               <div className="flex items-center gap-2.5">
                 <div className="w-2 h-2 rounded-full bg-emerald-400 animate-ping" />
                 <div className="text-[11px] font-mono text-slate-300 truncate">
@@ -1600,7 +1600,7 @@ export function MenuControlCenterWindow({
           </aside>
 
           {/* Right Main Content Pane */}
-          <main className="flex-1 min-w-0 overflow-y-auto p-6 bg-slate-950/40 relative">
+          <main className="flex-1 min-w-0 w-full overflow-y-auto p-3.5 sm:p-6 bg-slate-950/40 relative">
             {/* 1. GENERAL TAB */}
             {activeTab === "general" && (
               <div className="space-y-6 max-w-3xl">
@@ -2029,7 +2029,7 @@ export function MenuControlCenterWindow({
                     </span>
                   </div>
 
-                  {/* TWO-COLUMN ONLINE BRAIN VS OFFLINE/LOCAL ENGINE + SMART AUTO-ROUTING */}
+                  {/* SMART CLOUD AUTO-ROUTING BANNER (100% Cloud-Only BYOK) */}
                   <div className="p-4 rounded-2xl bg-white/5 border border-cyan-400/30 space-y-3">
                     <div className="flex flex-wrap items-center justify-between gap-2">
                       <div>
@@ -2038,7 +2038,7 @@ export function MenuControlCenterWindow({
                           <span>{ui.labels.smartAutoRouting}</span>
                         </div>
                         <p className="text-[11px] text-slate-400">
-                          Routes heavy coding/vision/3D tasks to Online Brain and cascades seamlessly to Offline Engine when offline.
+                          100% Cloud BYOK Engine: automatically routes chat, coding, vision, and 3D Studio tasks across your configured cloud keys.
                         </p>
                       </div>
                       <button
@@ -2058,14 +2058,10 @@ export function MenuControlCenterWindow({
                         {smartAutoRouting ? "Smart Auto: ON" : "Manual"}
                       </button>
                     </div>
-                    <div className="grid grid-cols-1 md:grid-cols-2 gap-2.5 text-[11px]">
+                    <div className="grid grid-cols-1 gap-2.5 text-[11px]">
                       <div className="p-2.5 rounded-xl bg-cyan-950/30 border border-cyan-400/20">
                         <div className="font-bold text-cyan-300 mb-1">{ui.labels.onlineBrain}</div>
-                        <div className="text-slate-300">Gemini • DeepSeek • Groq • Claude • OpenRouter • GitHub Copilot</div>
-                      </div>
-                      <div className="p-2.5 rounded-xl bg-emerald-950/30 border border-emerald-400/20">
-                        <div className="font-bold text-emerald-300 mb-1">{ui.labels.offlineEngine}</div>
-                        <div className="text-slate-300">Ollama (qwen3.5:4b, think:false) • Local Llama • FreeLLMAPI (31415) • n8n/MCP</div>
+                        <div className="text-slate-300">Gemini 2.5 / 3.0+ • DeepSeek • Groq • Claude • OpenRouter • Custom BYOK</div>
                       </div>
                     </div>
                   </div>

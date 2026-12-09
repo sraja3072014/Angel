@@ -71,6 +71,7 @@ fn get_primary_work_area() -> (i32, i32, i32, i32) {
 
 /// Initializes the transparent, always-on-top `companion_avatar` window (440x540)
 /// positioned at the bottom-right corner of the primary monitor work area.
+#[cfg(not(target_os = "android"))]
 pub fn init_companion_avatar(app_handle: tauri::AppHandle) {
     let win_opt = if let Some(win) = app_handle.get_webview_window("companion_avatar") {
         Some(win)

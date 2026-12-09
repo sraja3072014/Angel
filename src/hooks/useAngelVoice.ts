@@ -54,8 +54,127 @@ export interface UseAngelVoiceOptions {
   onProposal?: (proposal: TamilLiveProposal) => void;
   onTranscriptFinalized?: (finalText: string) => void;
   onAutoSend?: (finalText: string) => void;
+  onVoiceDirectResponse?: (transcript: string, reply: string) => void;
   onListeningStart?: () => void;
+  onVoiceError?: (errorMessage: string) => void;
   [key: string]: any;
+}
+
+function resolveGeminiAudioApiKey(): string {
+  try {
+    const direct = (localStorage.getItem("angel_gemini_key") || "").trim();
+    if (direct.startsWith("AIza") && direct.length >= 20) return direct;
+    const rawProvs = localStorage.getItem("angel_ai_providers");
+    if (rawProvs) {
+      const provs = JSON.parse(rawProvs) as Array<{ id?: string; apiKey?: string }>;
+      const gem = provs.find((p) => p.id === "gemini")?.apiKey || "";
+      const key = gem
+        .split(/[\n,;]+/)
+        .map((s) => s.trim())
+        .find((k) => k.startsWith("AIza") && k.length >= 20);
+      if (key) return key;
+    }
+    const rawCfg = localStorage.getItem("angel_config");
+    if (rawCfg) {
+      const cfg = JSON.parse(rawCfg);
+      const k = String(cfg?.geminiKey || "").trim();
+      if (k.startsWith("AIza") && k.length >= 20) return k;
+    }
+  } catch {}
+  return "";
+}
+
+async function blobToBase64Data(blob: Blob): Promise<string> {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onloadend = () => {
+      const res = typeof reader.result === "string" ? reader.result : "";
+      const commaIdx = res.indexOf(",");
+      if (commaIdx >= 0) resolve(res.slice(commaIdx + 1));
+      else reject(new Error("Failed to encode recorded audio."));
+    };
+    reader.onerror = () => reject(new Error("Audio encoding error."));
+    reader.readAsDataURL(blob);
+  });
+}
+
+async function processAudioBlobWithGemini(
+  blob: Blob
+): Promise<{ transcript: string; reply: string }> {
+  const apiKey = resolveGeminiAudioApiKey();
+  if (!apiKey) {
+    throw new Error("Voice capture needs a Google Gemini API key (AIza...) in Menu -> AI Brain.");
+  }
+  const base64Audio = await blobToBase64Data(blob);
+  const rawMime = (blob.type || "audio/webm").split(";")[0].trim() || "audio/webm";
+  const configuredModel = (localStorage.getItem("angel_primary_model") || "")
+    .replace(/^models\//i, "")
+    .trim();
+  const candidates = [
+    ...(configuredModel && /gemini/i.test(configuredModel) ? [configuredModel] : []),
+    "gemini-2.5-flash",
+    "gemini-3-flash-preview",
+    "gemini-2.0-flash",
+  ];
+  const models = Array.from(new Set(candidates));
+
+  let lastErr = "Audio processing failed";
+  for (const model of models) {
+    try {
+      const res = await fetch(
+        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+          model
+        )}:generateContent?key=${encodeURIComponent(apiKey)}`,
+        {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            contents: [
+              {
+                parts: [
+                  {
+                    text:
+                      "Listen to the user's Tamil/English/Tanglish speech, write what they asked, and answer naturally in the same language. " +
+                      'Reply STRICTLY as JSON with two keys: {"transcript":"<exact user speech>","reply":"<your helpful 1-4 sentence answer in the same language>"}. ' +
+                      'If only silence/noise with no speech, return {"transcript":"","reply":""}.',
+                  },
+                  { inlineData: { mimeType: rawMime, data: base64Audio } },
+                ],
+              },
+            ],
+          }),
+          signal: AbortSignal.timeout(30_000),
+        }
+      );
+      if (!res.ok) {
+        let msg = `HTTP ${res.status}`;
+        try {
+          const j = await res.json();
+          msg = j?.error?.message || msg;
+        } catch {}
+        lastErr = `${model}: ${msg}`;
+        continue;
+      }
+      const json = await res.json();
+      const rawText = String(json?.candidates?.[0]?.content?.parts?.[0]?.text || "").trim();
+      if (!rawText) return { transcript: "", reply: "" };
+
+      const fencedMatch = rawText.match(/\{[\s\S]*\}/);
+      if (fencedMatch) {
+        try {
+          const parsed = JSON.parse(fencedMatch[0]);
+          const transcript = String(parsed?.transcript || "").trim();
+          const reply = String(parsed?.reply || "").trim();
+          return { transcript, reply };
+        } catch {}
+      }
+      if (/^empty$/i.test(rawText)) return { transcript: "", reply: "" };
+      return { transcript: rawText, reply: "" };
+    } catch (e: any) {
+      lastErr = `${model}: ${e?.message || e}`;
+    }
+  }
+  throw new Error(`Gemini Audio error: ${lastErr}`);
 }
 
 export function broadcastAngelVoiceEvent(detail: {
@@ -110,6 +229,10 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
   const finalizedIndexSetRef = useRef<Set<number>>(new Set());
   const lastFinalIndexRef = useRef<number>(-1);
   const micReadyFiredRef = useRef<boolean>(false);
+  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
+  const mediaChunksRef = useRef<Blob[]>([]);
+  const mediaAutoSendRef = useRef<boolean>(true);
+  const mediaStopRafRef = useRef<number>(0);
 
   if (!liveClientRef.current) {
     liveClientRef.current = new AngelTamilLiveClient();
@@ -296,6 +419,20 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
       }
 
       const commitFinalized = (): string => {
+        if (mediaStopRafRef.current) {
+          cancelAnimationFrame(mediaStopRafRef.current);
+          mediaStopRafRef.current = 0;
+        }
+        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
+          mediaAutoSendRef.current = autoSendIfContinuous || true;
+          try {
+            mediaRecorderRef.current.requestData?.();
+          } catch {}
+          try {
+            mediaRecorderRef.current.stop();
+          } catch {}
+          return "";
+        }
         try {
           recognitionRef.current?.stop();
         } catch {}
@@ -370,19 +507,167 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
     }
   }, []);
 
+  const startMediaRecorderFallback = useCallback(async () => {
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      micStreamRef.current = stream;
+      mediaChunksRef.current = [];
+      mediaAutoSendRef.current = true;
+
+      const mimeType =
+        typeof MediaRecorder !== "undefined"
+          ? MediaRecorder.isTypeSupported?.("audio/webm;codecs=opus")
+            ? "audio/webm;codecs=opus"
+            : MediaRecorder.isTypeSupported?.("audio/webm")
+            ? "audio/webm"
+            : MediaRecorder.isTypeSupported?.("audio/mp4")
+            ? "audio/mp4"
+            : ""
+          : "";
+      const recorder = mimeType
+        ? new MediaRecorder(stream, { mimeType })
+        : new MediaRecorder(stream);
+      mediaRecorderRef.current = recorder;
+
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) {
+          mediaChunksRef.current.push(ev.data);
+        }
+      };
+
+      const recordingStartedAt = Date.now();
+      recorder.onstop = async () => {
+        if (mediaStopRafRef.current) {
+          cancelAnimationFrame(mediaStopRafRef.current);
+          mediaStopRafRef.current = 0;
+        }
+        mediaRecorderRef.current = null;
+        setIsListening(false);
+        stopWaveformLoop();
+
+        // Small tick ensures trailing MediaRecorder ondataavailable chunk flushes on Android WebView
+        await new Promise((r) => setTimeout(r, 80));
+        const audioBlob = new Blob(mediaChunksRef.current, {
+          type: recorder.mimeType || mimeType || "audio/webm",
+        });
+        mediaChunksRef.current = [];
+        const elapsedMs = Date.now() - recordingStartedAt;
+
+        if (audioBlob.size <= 1024 || elapsedMs < 450) {
+          setHudState("Ready");
+          options?.onVoiceError?.(
+            `Audio clip too short (${audioBlob.size} B). Hold and speak clearly before tapping Stop.`
+          );
+          return;
+        }
+
+        setHudState("Converting to Text");
+        try {
+          const { transcript, reply } = await processAudioBlobWithGemini(audioBlob);
+          const finalized = dedupeRepeatedTranscript(normalizeTanglishTranscript(transcript));
+          if (!finalized) {
+            setHudState("Ready");
+            options?.onVoiceError?.("Could not recognize speech in the recording. Please try speaking again.");
+            return;
+          }
+          setLiveTranscript(finalized);
+          if (mediaAutoSendRef.current && reply && options?.onVoiceDirectResponse) {
+            options.onVoiceDirectResponse(finalized, reply);
+          } else if (mediaAutoSendRef.current && options?.onAutoSend) {
+            options.onAutoSend(finalized);
+          } else {
+            options?.onTranscriptFinalized?.(finalized);
+          }
+        } catch (err: any) {
+          options?.onVoiceError?.(err?.message || "Voice transcription failed.");
+        } finally {
+          setHudState("Ready");
+        }
+      };
+
+      setIsListening(true);
+      setHudState("Listening (Tamil)");
+      // Start with 250ms timeslice so ondataavailable continuously collects chunks on Android WebView
+      recorder.start(250);
+
+      // Voice Activity Detection with 1.5s warm-up grace period + ~2.0s silence auto-stop
+      try {
+        const Ctx = window.AudioContext || (window as any).webkitAudioContext;
+        const ctx = audioCtxRef.current || new Ctx();
+        audioCtxRef.current = ctx;
+        if (ctx.state === "suspended") {
+          void ctx.resume().catch(() => {});
+        }
+        const src = ctx.createMediaStreamSource(stream);
+        const analyser = ctx.createAnalyser();
+        analyser.fftSize = 256;
+        src.connect(analyser);
+        const timeBins = new Uint8Array(analyser.fftSize);
+        const startedAt = recordingStartedAt;
+        let speechFrames = 0;
+        let lastSoundAt = startedAt;
+        let smoothLevel = 0.08;
+
+        const monitorVad = () => {
+          if (!mediaRecorderRef.current || mediaRecorderRef.current.state === "inactive") return;
+          analyser.getByteTimeDomainData(timeBins);
+          let sumSq = 0;
+          for (let i = 0; i < timeBins.length; i++) {
+            const norm = (timeBins[i] - 128) / 128;
+            sumSq += norm * norm;
+          }
+          const rms = Math.sqrt(sumSq / Math.max(1, timeBins.length));
+          const rawLevel = Math.min(1, rms * 6.5);
+          smoothLevel += ((rawLevel > 0.08 ? rawLevel : 0.08) - smoothLevel) * 0.28;
+          setWaveformLevel(smoothLevel);
+
+          const now = Date.now();
+          // 1.5s initial warm-up grace period before counting silence / triggering auto-stop
+          if (now - startedAt > 1500) {
+            if (rms > 0.018) {
+              speechFrames += 1;
+              lastSoundAt = now;
+            }
+            if ((speechFrames >= 5 && now - lastSoundAt > 2000) || now - startedAt > 30_000) {
+              try {
+                mediaRecorderRef.current.requestData?.();
+              } catch {}
+              try {
+                mediaRecorderRef.current.stop();
+              } catch {}
+              return;
+            }
+          } else if (rms > 0.018) {
+            speechFrames += 1;
+            lastSoundAt = now;
+          }
+          mediaStopRafRef.current = requestAnimationFrame(monitorVad);
+        };
+        mediaStopRafRef.current = requestAnimationFrame(monitorVad);
+      } catch {
+        setWaveformLevel(0.14);
+      }
+    } catch (err: any) {
+      setIsListening(false);
+      setContinuousMode(false);
+      stopWaveformLoop();
+      setHudState("Ready");
+      options?.onVoiceError?.(`Microphone access failed: ${err?.message || err}`);
+    }
+  }, [options, stopWaveformLoop]);
+
   const toggleTamilListening = useCallback(() => {
-    if (isListening) {
+    if (isListening || (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive")) {
       return stopDiscussionAndFinalize();
     }
 
+    const isMobileOrAndroid =
+      typeof navigator !== "undefined" &&
+      (/Android|iPhone|iPad|iPod|Mobile/i.test(navigator.userAgent) ||
+        ("ontouchstart" in window && window.innerWidth < 1024));
     const SpeechRec = (window as any).SpeechRecognition || (window as any).webkitSpeechRecognition;
-    if (!SpeechRec) {
-      setAssistantReplyTa("உலாவியில் நேரடி SpeechRecognition ஆதரவு இல்லை; Main Prompt Box-ல் தமிழில் தட்டச்சு செய்யவும்.");
-      return "";
-    }
 
     interruptAndBargeIn();
-    liveClientRef.current?.connectGeminiLiveWebSocket();
     if (watchdogTimerRef.current) {
       window.clearTimeout(watchdogTimerRef.current);
       watchdogTimerRef.current = null;
@@ -396,6 +681,14 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
     micReadyFiredRef.current = false;
     setLiveTranscript("");
     options?.onListeningStart?.();
+
+    // Bypass Web SpeechRecognition completely on Android / Mobile WebView: use MediaRecorder + Gemini Audio directly
+    if (isMobileOrAndroid || !SpeechRec) {
+      void startMediaRecorderFallback();
+      return "";
+    }
+
+    liveClientRef.current?.connectGeminiLiveWebSocket();
 
     const playMicReadyChime = () => {
       try {
@@ -504,6 +797,17 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
       // If ta-IN isn't supported on a given system, fall back cleanly to en-IN without dropping session
       if (event?.error === "language-not-supported" && rec.lang === "ta-IN") {
         rec.lang = "en-IN";
+        return;
+      }
+      // If SpeechRecognition fails without any recognized speech, automatically switch to MediaRecorder + Gemini STT
+      if (!latestTranscriptRef.current && !finalBufferRef.current) {
+        try {
+          recognitionRef.current = null;
+          rec.stop();
+        } catch {}
+        void startMediaRecorderFallback();
+      } else {
+        options?.onVoiceError?.(`Mic error: ${event?.error || "Speech recognition error"}`);
       }
     };
 
@@ -546,7 +850,15 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
     recognitionRef.current = rec;
     rec.start();
     return "";
-  }, [interruptAndBargeIn, isListening, startLiveMicWaveform, stopDiscussionAndFinalize, stopWaveformLoop]);
+  }, [
+    interruptAndBargeIn,
+    isListening,
+    options,
+    startLiveMicWaveform,
+    startMediaRecorderFallback,
+    stopDiscussionAndFinalize,
+    stopWaveformLoop,
+  ]);
 
   useEffect(() => {
     const onGlobalControl = (e: any) => {
@@ -599,18 +911,39 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
     continuousMode,
     setContinuousMode,
     rearmAfterTts: () => {
-      if (!continuousModeRef.current || manualStopRef.current || recognitionRef.current) return;
+      if (
+        !continuousModeRef.current ||
+        manualStopRef.current ||
+        recognitionRef.current ||
+        (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive")
+      ) {
+        return;
+      }
       if (rearmTimerRef.current) window.clearTimeout(rearmTimerRef.current);
 
       const waitForSpeechEnd = () => {
-        if (!continuousModeRef.current || manualStopRef.current || recognitionRef.current) return;
+        if (
+          !continuousModeRef.current ||
+          manualStopRef.current ||
+          recognitionRef.current ||
+          (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive")
+        ) {
+          return;
+        }
         if (angelVoice.isCurrentlySpeaking()) {
           rearmTimerRef.current = window.setTimeout(waitForSpeechEnd, 100);
           return;
         }
         rearmTimerRef.current = window.setTimeout(() => {
           rearmTimerRef.current = null;
-          if (!continuousModeRef.current || manualStopRef.current || recognitionRef.current) return;
+          if (
+            !continuousModeRef.current ||
+            manualStopRef.current ||
+            recognitionRef.current ||
+            (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive")
+          ) {
+            return;
+          }
           toggleTamilListening();
         }, 350);
       };
