@@ -1070,9 +1070,18 @@ export default function App() {
     if (exactMatch) {
       return exactMatch.id;
     }
-    const fallback = models[0]?.id || "auto";
-    localStorage.setItem("angel_active_provider", models[0]?.providerId || "auto");
-    localStorage.setItem("angel_primary_model", models[0]?.modelId || "auto-smart");
+    const defaultGemini =
+      models.find((m) => m.providerId === "gemini" && m.modelId === "gemini-3.1-flash-lite") ||
+      models.find((m) => m.providerId === "gemini" && m.modelId === "gemini-3-flash-preview") ||
+      models.find((m) => m.providerId === "gemini") ||
+      models[0];
+    const fallback = defaultGemini?.id || "gemini";
+    if (!savedProvider) {
+      localStorage.setItem("angel_active_provider", defaultGemini?.providerId || "gemini");
+    }
+    if (!savedModel) {
+      localStorage.setItem("angel_primary_model", defaultGemini?.modelId || "gemini-3.1-flash-lite");
+    }
     return fallback;
   });
   const [showModelDropdown, setShowModelDropdown] = useState(false);
@@ -1353,6 +1362,8 @@ export default function App() {
           setSpeaking(false);
           rearmAfterTts();
         });
+      } else {
+        rearmAfterTts();
       }
     },
   });
@@ -2855,7 +2866,7 @@ NEVER produce any Python (.py) code or dependencies.`;
 
   return (
     <div
-      className={`h-[100dvh] w-screen flex select-none overflow-hidden font-sans relative transition-colors duration-300 ${
+      className={`h-[100dvh] max-h-[100dvh] md:h-screen md:max-h-none w-screen flex select-none overflow-hidden font-sans relative transition-colors duration-300 ${
         dashboardTheme === "light"
           ? "bg-slate-100 text-slate-900"
           : "bg-[#030508] text-white"
@@ -2895,7 +2906,7 @@ NEVER produce any Python (.py) code or dependencies.`;
               } catch {}
             }
           }}
-          className="min-h-14 pt-[max(env(safe-area-inset-top),28px)] md:pt-0 md:h-14 pb-2 md:pb-0 px-4 bg-slate-950/40 border-b border-white/10 backdrop-blur-xl flex items-center justify-between shrink-0 select-none cursor-default"
+          className="min-h-14 pt-[max(env(safe-area-inset-top),32px)] md:pt-0 md:h-14 pb-2 md:pb-0 px-4 bg-slate-950/40 border-b border-white/10 backdrop-blur-xl flex items-center justify-between shrink-0 select-none cursor-default"
         >
           {/* Top-Left Menu Drawer (Mobile) + Transparent Clock & Weather Widget (Koduvai, IST) */}
           <div className="flex items-center gap-2">
@@ -3741,7 +3752,7 @@ NEVER produce any Python (.py) code or dependencies.`;
         {isMobileViewport && (
           <nav
             aria-label="Mobile Navigation"
-            className="shrink-0 bg-slate-950/85 border-t border-white/10 backdrop-blur-2xl px-2 pt-1.5 pb-[max(0.5rem,env(safe-area-inset-bottom))] grid grid-cols-4 gap-1 z-30"
+            className="shrink-0 bg-slate-950/85 border-t border-white/10 backdrop-blur-2xl px-2 pt-1.5 pb-[max(env(safe-area-inset-bottom),14px)] grid grid-cols-4 gap-1 z-30"
           >
             <button
               type="button"

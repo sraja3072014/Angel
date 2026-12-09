@@ -564,13 +564,15 @@ export function MenuControlCenterWindow({
 
   const handleChangeProviderModel = (providerId: string, newModel: string) => {
     handleUpdateProvider(providerId, { defaultModel: newModel });
-    setSelectedModel(newModel);
-    localStorage.setItem("angel_primary_model", newModel);
-    window.dispatchEvent(
-      new CustomEvent("angel-model-changed", {
-        detail: { model: newModel, provider: providerId },
-      })
-    );
+    if (providerId === activeProviderId) {
+      setSelectedModel(newModel);
+      localStorage.setItem("angel_primary_model", newModel);
+      window.dispatchEvent(
+        new CustomEvent("angel-model-changed", {
+          detail: { model: newModel, provider: providerId },
+        })
+      );
+    }
   };
 
   const handleDiscoverGeminiModels = async (provider: AIProviderConfig) => {
@@ -707,6 +709,7 @@ export function MenuControlCenterWindow({
         detail: { model: selectedModel, provider: activeProviderId },
       })
     );
+    window.dispatchEvent(new CustomEvent("angel-brain-saved"));
     showToast("AI Brain & Multi-Provider configuration saved!");
   };
 
@@ -2143,10 +2146,40 @@ export function MenuControlCenterWindow({
                                   <td className="px-3.5 py-2.5 font-bold flex items-center gap-2">
                                     <span>{p.name}</span>
                                   </td>
-                                  <td className="px-3.5 py-2.5 font-mono text-[11px] text-cyan-200">
-                                    {(!p.defaultModel || p.defaultModel === "Auto")
-                                      ? "Auto (Smart Failover)"
-                                      : p.defaultModel}
+                                  <td
+                                    className="px-3.5 py-2 font-mono text-[11px] text-cyan-200"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    {(() => {
+                                      const extraModels =
+                                        p.id === "antigravity"
+                                          ? ["gemini-3.5-pro", "gemini-3.1-pro-preview", "claude-sonnet-4-6"]
+                                          : [];
+                                      const optionSet = Array.from(
+                                        new Set([
+                                          ...extraModels,
+                                          ...(p.availableModels || []),
+                                          ...(p.defaultModel && p.defaultModel !== "Auto" ? [p.defaultModel] : []),
+                                        ])
+                                      ).filter(Boolean);
+                                      const currentModel = p.defaultModel || "Auto";
+                                      return (
+                                        <select
+                                          value={currentModel}
+                                          onChange={(e) => handleChangeProviderModel(p.id, e.target.value)}
+                                          className="w-full max-w-[210px] px-2 py-1 rounded-lg bg-slate-950/90 border border-white/15 text-[11px] font-mono text-cyan-200 focus:outline-none focus:border-cyan-400 transition cursor-pointer"
+                                        >
+                                          <option value="Auto" className="bg-slate-900 text-white">
+                                            Auto (Smart Failover)
+                                          </option>
+                                          {optionSet.map((m) => (
+                                            <option key={m} value={m} className="bg-slate-900 text-white">
+                                              {m}
+                                            </option>
+                                          ))}
+                                        </select>
+                                      );
+                                    })()}
                                   </td>
                                   <td className="px-3.5 py-2.5">
                                     <span

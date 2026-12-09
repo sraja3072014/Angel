@@ -47,7 +47,7 @@ export function tryHandleLocalTimeOrDate(prompt: string): { handled: boolean; re
 
   const lower = trimmed.toLowerCase();
   const isTimeQuery =
-    /\b(what(?:'s| is)?(?: the)?(?: current| local)? time|current time|time now|time in (?:your|my) location|tell me the time|what time is it)\b/i.test(
+    /\b(what(?:'s| is)?(?: the)?(?: current| local)? time|current time|time now|time in (?:your|my) location|tell(?: me)?(?: the)? time|what time is it|time.*in\s+tamil)\b/i.test(
       lower
     ) || /இப்ப\s*டைம்|இப்போ\s*டைம்|டைம்\s*என்ன|நேரம்\s*என்ன|மணி\s*என்ன/.test(trimmed);
 
@@ -61,26 +61,26 @@ export function tryHandleLocalTimeOrDate(prompt: string): { handled: boolean; re
   }
 
   const now = new Date();
-  const isTamil = /[\u0B80-\u0BFF]/.test(trimmed);
+  const isTamil = /[\u0B80-\u0BFF]/.test(trimmed) || /\b(?:in\s+)?tamil\b|தமிழ்/i.test(trimmed);
 
   if (isTamil) {
     const taTime = formatNaturalTamilTime(now);
-    const taDate = `${now.getDate()} ${TA_MONTHS[now.getMonth()]} ${now.getFullYear()}, ${TA_DAYS[now.getDay()]}`;
+    const taDate = `${TA_DAYS[now.getDay()]}, ${now.getDate()} ${TA_MONTHS[now.getMonth()]} ${now.getFullYear()}`;
     if (isTimeQuery && isDateQuery) {
       return {
         handled: true,
-        reply: `இப்போது நேரம்: ${taTime}. இன்றைய தேதி: ${taDate}.`,
+        reply: `இப்போது நேரம் ${taTime}, ${taDate}.`,
       };
     }
     if (isDateQuery) {
       return {
         handled: true,
-        reply: `இன்றைய தேதி: ${taDate} (நேரம்: ${taTime}).`,
+        reply: `இன்றைய தேதி ${taDate}, நேரம் ${taTime}.`,
       };
     }
     return {
       handled: true,
-      reply: `இப்போது நேரம்: ${taTime} (${taDate}).`,
+      reply: `இப்போது நேரம் ${taTime}, ${taDate}.`,
     };
   }
 

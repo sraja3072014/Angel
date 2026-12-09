@@ -65,6 +65,7 @@ export const DEFAULT_GEMINI_MODEL = "gemini-3-flash-preview";
 
 const GEMINI_MODEL_FALLBACKS = [
   DEFAULT_GEMINI_MODEL,
+  "gemini-3.1-flash-lite",
   "gemini-3.5-pro",
   "gemini-3-pro",
 ] as const;
@@ -104,7 +105,14 @@ export const DEFAULT_AI_PROVIDERS: AIProviderConfig[] = [
     apiKey: "",
     endpoint: "https://generativelanguage.googleapis.com",
     defaultModel: "gemini-3.5-pro",
-    availableModels: ["gemini-3-flash-preview", "gemini-3.5-pro", "gemini-3-pro", "claude-3-7-sonnet-latest", "gpt-4.1"],
+    availableModels: [
+      "gemini-3.5-pro",
+      "gemini-3.1-pro-preview",
+      "claude-sonnet-4-6",
+      "gemini-3-flash-preview",
+      "gemini-3-pro",
+      "gpt-4.1",
+    ],
     enabled: true,
     status: "missing_key",
     description: "Antigravity Multi-Agent Cloud Brain — deep reasoning, code synthesis & tool orchestration.",

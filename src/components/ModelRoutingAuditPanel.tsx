@@ -5,8 +5,9 @@ import {
   AngelModelRoutingConfig,
   BrainRouteRole,
   EndpointHealthResult,
-  getAvailableModelsForMode,
+  getAvailableRoutingModelOptions,
   loadModelRoutingConfig,
+  RoutingModelOption,
   saveModelRoutingConfig,
   testRoutedEndpointHealth,
 } from "../services/angelModelRouter";
@@ -28,6 +29,9 @@ export function ModelRoutingAuditPanel({
   showRouting?: boolean;
 }) {
   const [routing, setRouting] = useState<AngelModelRoutingConfig>(() => loadModelRoutingConfig());
+  const [modelOptions, setModelOptions] = useState<RoutingModelOption[]>(() =>
+    getAvailableRoutingModelOptions()
+  );
   const [healthMap, setHealthMap] = useState<Record<string, EndpointHealthResult>>({});
   const [testingRole, setTestingRole] = useState<string | null>(null);
   const [savedNotice, setSavedNotice] = useState(false);
@@ -52,11 +56,44 @@ export function ModelRoutingAuditPanel({
     }
   }, [showAuditLog]);
 
+  useEffect(() => {
+    const refreshModels = () => {
+      setModelOptions(getAvailableRoutingModelOptions());
+    };
+    const syncSavedRouting = () => {
+      setRouting((prev) => {
+        saveModelRoutingConfig(prev);
+        return prev;
+      });
+    };
+    window.addEventListener("angel-models-updated", refreshModels);
+    window.addEventListener("angel-brain-saved", syncSavedRouting);
+    return () => {
+      window.removeEventListener("angel-models-updated", refreshModels);
+      window.removeEventListener("angel-brain-saved", syncSavedRouting);
+    };
+  }, []);
+
   const updateRouteModel = (role: BrainRouteRole, modelName: string) => {
-    setRouting((prev) => ({
-      ...prev,
-      [role]: { ...prev[role], modelName },
-    }));
+    const matched = modelOptions.find((opt) => opt.value === modelName);
+    setRouting((prev) => {
+      const next: AngelModelRoutingConfig = {
+        ...prev,
+        [role]: {
+          ...prev[role],
+          mode: "online",
+          modelName,
+          ...(matched
+            ? {
+                providerType: matched.providerType,
+                baseUrl: matched.baseUrl,
+              }
+            : {}),
+        },
+      };
+      saveModelRoutingConfig(next);
+      return next;
+    });
   };
 
   const handleSaveRouting = () => {
@@ -103,7 +140,8 @@ export function ModelRoutingAuditPanel({
             {ROLE_LABELS.map((item) => {
               const cfg = routing[item.key];
               const health = healthMap[item.key];
-              const models = getAvailableModelsForMode("online");
+              const currentVal = cfg.modelName || "Auto";
+              const hasCurrentInOptions = modelOptions.some((o) => o.value === currentVal);
               return (
                 <div
                   key={item.key}
@@ -118,13 +156,16 @@ export function ModelRoutingAuditPanel({
 
                   <div>
                     <select
-                      value={models.includes(cfg.modelName) ? cfg.modelName : "Auto"}
+                      value={currentVal}
                       onChange={(e) => updateRouteModel(item.key, e.target.value)}
                       className="w-full px-2 py-1.5 rounded-lg bg-slate-950 border border-white/15 text-slate-200 text-[11px]"
                     >
-                      {models.map((m) => (
-                        <option key={m} value={m}>
-                          {m === "Auto" ? "Auto (Gemini 3.0+ Failover)" : m}
+                      {!hasCurrentInOptions && currentVal !== "Auto" && (
+                        <option value={currentVal}>{currentVal}</option>
+                      )}
+                      {modelOptions.map((opt) => (
+                        <option key={opt.value} value={opt.value}>
+                          {opt.label}
                         </option>
                       ))}
                     </select>

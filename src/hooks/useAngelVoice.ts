@@ -63,7 +63,7 @@ export interface UseAngelVoiceOptions {
 function resolveGeminiAudioApiKey(): string {
   try {
     const direct = (localStorage.getItem("angel_gemini_key") || "").trim();
-    if (direct.startsWith("AIza") && direct.length >= 20) return direct;
+    if (direct) return direct;
     const rawProvs = localStorage.getItem("angel_ai_providers");
     if (rawProvs) {
       const provs = JSON.parse(rawProvs) as Array<{ id?: string; apiKey?: string }>;
@@ -71,17 +71,96 @@ function resolveGeminiAudioApiKey(): string {
       const key = gem
         .split(/[\n,;]+/)
         .map((s) => s.trim())
-        .find((k) => k.startsWith("AIza") && k.length >= 20);
+        .find((k) => k.length > 0);
       if (key) return key;
     }
     const rawCfg = localStorage.getItem("angel_config");
     if (rawCfg) {
       const cfg = JSON.parse(rawCfg);
       const k = String(cfg?.geminiKey || "").trim();
-      if (k.startsWith("AIza") && k.length >= 20) return k;
+      if (k) return k;
     }
+    const envKey =
+      typeof import.meta !== "undefined"
+        ? String((import.meta as any).env?.VITE_GEMINI_API_KEY || "").trim()
+        : "";
+    if (envKey) return envKey;
   } catch {}
   return "";
+}
+
+function downsampleFloat32(
+  buffer: Float32Array,
+  inputSampleRate: number,
+  outputSampleRate: number
+): Float32Array {
+  if (inputSampleRate <= outputSampleRate) return buffer;
+  const ratio = inputSampleRate / outputSampleRate;
+  const newLength = Math.max(1, Math.round(buffer.length / ratio));
+  const result = new Float32Array(newLength);
+  let offsetResult = 0;
+  let offsetBuffer = 0;
+  while (offsetResult < result.length) {
+    const nextOffsetBuffer = Math.min(buffer.length, Math.round((offsetResult + 1) * ratio));
+    let accum = 0;
+    let count = 0;
+    for (let i = offsetBuffer; i < nextOffsetBuffer; i++) {
+      accum += buffer[i];
+      count++;
+    }
+    result[offsetResult] = count > 0 ? accum / count : buffer[offsetBuffer] || 0;
+    offsetResult++;
+    offsetBuffer = nextOffsetBuffer;
+  }
+  return result;
+}
+
+function encodeWavFromPcmChunks(
+  chunks: Float32Array[],
+  inputSampleRate: number,
+  targetSampleRate = 16000
+): Blob {
+  let totalLength = 0;
+  for (const chunk of chunks) totalLength += chunk.length;
+  const merged = new Float32Array(totalLength);
+  let offset = 0;
+  for (const chunk of chunks) {
+    merged.set(chunk, offset);
+    offset += chunk.length;
+  }
+  const samples = downsampleFloat32(merged, inputSampleRate || 48000, targetSampleRate);
+  const effectiveRate = inputSampleRate > targetSampleRate ? targetSampleRate : (inputSampleRate || targetSampleRate);
+  const buffer = new ArrayBuffer(44 + samples.length * 2);
+  const view = new DataView(buffer);
+
+  const writeString = (pos: number, str: string) => {
+    for (let i = 0; i < str.length; i++) {
+      view.setUint8(pos + i, str.charCodeAt(i));
+    }
+  };
+
+  writeString(0, "RIFF");
+  view.setUint32(4, 36 + samples.length * 2, true);
+  writeString(8, "WAVE");
+  writeString(12, "fmt ");
+  view.setUint32(16, 16, true); // PCM chunk size
+  view.setUint16(20, 1, true); // PCM format
+  view.setUint16(22, 1, true); // mono
+  view.setUint32(24, effectiveRate, true);
+  view.setUint32(28, effectiveRate * 2, true);
+  view.setUint16(32, 2, true);
+  view.setUint16(34, 16, true); // 16-bit
+  writeString(36, "data");
+  view.setUint32(40, samples.length * 2, true);
+
+  let byteOffset = 44;
+  for (let i = 0; i < samples.length; i++) {
+    const clamped = Math.max(-1, Math.min(1, samples[i]));
+    view.setInt16(byteOffset, clamped < 0 ? clamped * 0x8000 : clamped * 0x7fff, true);
+    byteOffset += 2;
+  }
+
+  return new Blob([buffer], { type: "audio/wav" });
 }
 
 async function blobToBase64Data(blob: Blob): Promise<string> {
@@ -103,18 +182,18 @@ async function processAudioBlobWithGemini(
 ): Promise<{ transcript: string; reply: string }> {
   const apiKey = resolveGeminiAudioApiKey();
   if (!apiKey) {
-    throw new Error("Voice capture needs a Google Gemini API key (AIza...) in Menu -> AI Brain.");
+    throw new Error("Voice capture needs a Google Gemini API key in Menu -> AI Brain.");
   }
   const base64Audio = await blobToBase64Data(blob);
-  const rawMime = (blob.type || "audio/webm").split(";")[0].trim() || "audio/webm";
+  const rawMime = (blob.type || "audio/wav").split(";")[0].trim() || "audio/wav";
   const configuredModel = (localStorage.getItem("angel_primary_model") || "")
     .replace(/^models\//i, "")
     .trim();
   const candidates = [
     ...(configuredModel && /gemini/i.test(configuredModel) ? [configuredModel] : []),
-    "gemini-2.5-flash",
+    "gemini-3.1-flash-lite",
     "gemini-3-flash-preview",
-    "gemini-2.0-flash",
+    "gemini-2.5-flash",
   ];
   const models = Array.from(new Set(candidates));
 
@@ -134,6 +213,7 @@ async function processAudioBlobWithGemini(
                 parts: [
                   {
                     text:
+                      "Context: The assistant's name is Angel (ஏஞ்சல்). When the user says Angel or ஏஞ்சல் in Tamil, Tanglish, or English (for example 'Angel ippo time ennachu'), always transcribe it accurately as 'Angel' or 'ஏஞ்சல்' — never as 'Jerry'. " +
                       "Listen to the user's Tamil/English/Tanglish speech, write what they asked, and answer naturally in the same language. " +
                       'Reply STRICTLY as JSON with two keys: {"transcript":"<exact user speech>","reply":"<your helpful 1-4 sentence answer in the same language>"}. ' +
                       'If only silence/noise with no speech, return {"transcript":"","reply":""}.',
@@ -229,10 +309,16 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
   const finalizedIndexSetRef = useRef<Set<number>>(new Set());
   const lastFinalIndexRef = useRef<number>(-1);
   const micReadyFiredRef = useRef<boolean>(false);
-  const mediaRecorderRef = useRef<MediaRecorder | null>(null);
-  const mediaChunksRef = useRef<Blob[]>([]);
-  const mediaAutoSendRef = useRef<boolean>(true);
-  const mediaStopRafRef = useRef<number>(0);
+  const pcmRecordingActiveRef = useRef<boolean>(false);
+  const pcmChunksRef = useRef<Float32Array[]>([]);
+  const pcmSampleRateRef = useRef<number>(48000);
+  const pcmProcessorRef = useRef<ScriptProcessorNode | null>(null);
+  const pcmSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const pcmSilentGainRef = useRef<GainNode | null>(null);
+  const pcmAudioCtxRef = useRef<AudioContext | null>(null);
+  const pcmStreamRef = useRef<MediaStream | null>(null);
+  const pcmAutoSendRef = useRef<boolean>(true);
+  const pcmStopInFlightRef = useRef<boolean>(false);
 
   if (!liveClientRef.current) {
     liveClientRef.current = new AngelTamilLiveClient();
@@ -419,18 +505,8 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
       }
 
       const commitFinalized = (): string => {
-        if (mediaStopRafRef.current) {
-          cancelAnimationFrame(mediaStopRafRef.current);
-          mediaStopRafRef.current = 0;
-        }
-        if (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive") {
-          mediaAutoSendRef.current = autoSendIfContinuous || true;
-          try {
-            mediaRecorderRef.current.requestData?.();
-          } catch {}
-          try {
-            mediaRecorderRef.current.stop();
-          } catch {}
+        if (pcmRecordingActiveRef.current) {
+          void stopWebAudioWavCapture(autoSendIfContinuous || true);
           return "";
         }
         try {
@@ -507,157 +583,183 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
     }
   }, []);
 
-  const startMediaRecorderFallback = useCallback(async () => {
+  const cleanupPcmNodes = useCallback(() => {
+    pcmRecordingActiveRef.current = false;
     try {
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
-      micStreamRef.current = stream;
-      mediaChunksRef.current = [];
-      mediaAutoSendRef.current = true;
+      pcmProcessorRef.current?.disconnect();
+    } catch {}
+    if (pcmProcessorRef.current) {
+      pcmProcessorRef.current.onaudioprocess = null;
+      pcmProcessorRef.current = null;
+    }
+    try {
+      pcmSourceRef.current?.disconnect();
+    } catch {}
+    pcmSourceRef.current = null;
+    try {
+      pcmSilentGainRef.current?.disconnect();
+    } catch {}
+    pcmSilentGainRef.current = null;
+    if (pcmStreamRef.current) {
+      try {
+        pcmStreamRef.current.getTracks().forEach((t) => t.stop());
+      } catch {}
+      pcmStreamRef.current = null;
+    }
+    if (pcmAudioCtxRef.current) {
+      try {
+        void pcmAudioCtxRef.current.close().catch(() => {});
+      } catch {}
+      pcmAudioCtxRef.current = null;
+    }
+  }, []);
 
-      const mimeType =
-        typeof MediaRecorder !== "undefined"
-          ? MediaRecorder.isTypeSupported?.("audio/webm;codecs=opus")
-            ? "audio/webm;codecs=opus"
-            : MediaRecorder.isTypeSupported?.("audio/webm")
-            ? "audio/webm"
-            : MediaRecorder.isTypeSupported?.("audio/mp4")
-            ? "audio/mp4"
-            : ""
-          : "";
-      const recorder = mimeType
-        ? new MediaRecorder(stream, { mimeType })
-        : new MediaRecorder(stream);
-      mediaRecorderRef.current = recorder;
+  const stopWebAudioWavCapture = useCallback(
+    async (autoSend = true) => {
+      if (pcmStopInFlightRef.current) return;
+      pcmStopInFlightRef.current = true;
+      pcmAutoSendRef.current = autoSend;
 
-      recorder.ondataavailable = (ev) => {
-        if (ev.data && ev.data.size > 0) {
-          mediaChunksRef.current.push(ev.data);
-        }
-      };
+      const capturedChunks = pcmChunksRef.current.slice();
+      const sampleRate = pcmSampleRateRef.current || 48000;
+      pcmChunksRef.current = [];
 
-      const recordingStartedAt = Date.now();
-      recorder.onstop = async () => {
-        if (mediaStopRafRef.current) {
-          cancelAnimationFrame(mediaStopRafRef.current);
-          mediaStopRafRef.current = 0;
-        }
-        mediaRecorderRef.current = null;
-        setIsListening(false);
-        stopWaveformLoop();
+      cleanupPcmNodes();
+      setIsListening(false);
+      stopWaveformLoop();
 
-        // Small tick ensures trailing MediaRecorder ondataavailable chunk flushes on Android WebView
-        await new Promise((r) => setTimeout(r, 80));
-        const audioBlob = new Blob(mediaChunksRef.current, {
-          type: recorder.mimeType || mimeType || "audio/webm",
-        });
-        mediaChunksRef.current = [];
-        const elapsedMs = Date.now() - recordingStartedAt;
-
-        if (audioBlob.size <= 1024 || elapsedMs < 450) {
-          setHudState("Ready");
+      try {
+        const wavBlob = encodeWavFromPcmChunks(capturedChunks, sampleRate, 16000);
+        if (wavBlob.size <= 2048) {
           options?.onVoiceError?.(
-            `Audio clip too short (${audioBlob.size} B). Hold and speak clearly before tapping Stop.`
+            `Audio clip too short (${wavBlob.size} B). Tap Mic, speak clearly, then tap Stop.`
           );
           return;
         }
 
         setHudState("Converting to Text");
-        try {
-          const { transcript, reply } = await processAudioBlobWithGemini(audioBlob);
-          const finalized = dedupeRepeatedTranscript(normalizeTanglishTranscript(transcript));
-          if (!finalized) {
-            setHudState("Ready");
-            options?.onVoiceError?.("Could not recognize speech in the recording. Please try speaking again.");
-            return;
-          }
-          setLiveTranscript(finalized);
-          if (mediaAutoSendRef.current && reply && options?.onVoiceDirectResponse) {
-            options.onVoiceDirectResponse(finalized, reply);
-          } else if (mediaAutoSendRef.current && options?.onAutoSend) {
-            options.onAutoSend(finalized);
-          } else {
-            options?.onTranscriptFinalized?.(finalized);
-          }
-        } catch (err: any) {
-          options?.onVoiceError?.(err?.message || "Voice transcription failed.");
-        } finally {
-          setHudState("Ready");
+        const { transcript, reply } = await processAudioBlobWithGemini(wavBlob);
+        const finalized = dedupeRepeatedTranscript(normalizeTanglishTranscript(transcript));
+        if (!finalized) {
+          options?.onVoiceError?.(
+            "Could not recognize speech in the recording. Please try speaking again."
+          );
+          return;
+        }
+        setLiveTranscript(finalized);
+        if (pcmAutoSendRef.current && reply && options?.onVoiceDirectResponse) {
+          options.onVoiceDirectResponse(finalized, reply);
+        } else if (pcmAutoSendRef.current && options?.onAutoSend) {
+          options.onAutoSend(finalized);
+        } else {
+          options?.onTranscriptFinalized?.(finalized);
+        }
+      } catch (err: any) {
+        options?.onVoiceError?.(err?.message || "Voice transcription failed.");
+      } finally {
+        pcmStopInFlightRef.current = false;
+        setIsListening(false);
+        stopWaveformLoop();
+        setHudState("Ready");
+      }
+    },
+    [cleanupPcmNodes, options, stopWaveformLoop]
+  );
+
+  const startWebAudioWavCapture = useCallback(async () => {
+    try {
+      cleanupPcmNodes();
+      pcmStopInFlightRef.current = false;
+      pcmChunksRef.current = [];
+      pcmAutoSendRef.current = true;
+
+      let stream: MediaStream;
+      try {
+        stream = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+          },
+        });
+      } catch {
+        stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      }
+      pcmStreamRef.current = stream;
+
+      const Ctx = window.AudioContext || (window as any).webkitAudioContext;
+      const ctx: AudioContext = new Ctx();
+      pcmAudioCtxRef.current = ctx;
+      if (ctx.state === "suspended") {
+        await ctx.resume().catch(() => {});
+      }
+      pcmSampleRateRef.current = ctx.sampleRate || 48000;
+
+      const source = ctx.createMediaStreamSource(stream);
+      const processor = ctx.createScriptProcessor(4096, 1, 1);
+      const silentGain = ctx.createGain();
+      silentGain.gain.value = 0;
+
+      pcmSourceRef.current = source;
+      pcmProcessorRef.current = processor;
+      pcmSilentGainRef.current = silentGain;
+      pcmRecordingActiveRef.current = true;
+
+      const startedAt = Date.now();
+      let speechFrames = 0;
+      let lastSpeechAt = startedAt;
+      let smoothLevel = 0.08;
+
+      processor.onaudioprocess = (event: AudioProcessingEvent) => {
+        if (!pcmRecordingActiveRef.current) return;
+        const input = event.inputBuffer.getChannelData(0);
+        if (!input || input.length === 0) return;
+
+        // Copy PCM samples for WAV encoding
+        pcmChunksRef.current.push(new Float32Array(input));
+
+        // Compute RMS for live waveform + post-speech silence detection
+        let sumSq = 0;
+        for (let i = 0; i < input.length; i++) {
+          const s = input[i];
+          sumSq += s * s;
+        }
+        const rms = Math.sqrt(sumSq / input.length);
+        const rawLevel = Math.min(1, rms * 7.5);
+        smoothLevel += ((rawLevel > 0.08 ? rawLevel : 0.08) - smoothLevel) * 0.3;
+        setWaveformLevel(smoothLevel);
+
+        const now = Date.now();
+        if (rms > 0.015) {
+          speechFrames += 1;
+          lastSpeechAt = now;
+        }
+        // Only auto-stop after 3.0s of continuous silence AFTER speech has been detected (or 60s max cap)
+        if ((speechFrames >= 4 && now - lastSpeechAt >= 3000) || now - startedAt >= 60_000) {
+          void stopWebAudioWavCapture(true);
         }
       };
 
+      source.connect(processor);
+      processor.connect(silentGain);
+      silentGain.connect(ctx.destination);
+
       setIsListening(true);
       setHudState("Listening (Tamil)");
-      // Start with 250ms timeslice so ondataavailable continuously collects chunks on Android WebView
-      recorder.start(250);
-
-      // Voice Activity Detection with 1.5s warm-up grace period + ~2.0s silence auto-stop
-      try {
-        const Ctx = window.AudioContext || (window as any).webkitAudioContext;
-        const ctx = audioCtxRef.current || new Ctx();
-        audioCtxRef.current = ctx;
-        if (ctx.state === "suspended") {
-          void ctx.resume().catch(() => {});
-        }
-        const src = ctx.createMediaStreamSource(stream);
-        const analyser = ctx.createAnalyser();
-        analyser.fftSize = 256;
-        src.connect(analyser);
-        const timeBins = new Uint8Array(analyser.fftSize);
-        const startedAt = recordingStartedAt;
-        let speechFrames = 0;
-        let lastSoundAt = startedAt;
-        let smoothLevel = 0.08;
-
-        const monitorVad = () => {
-          if (!mediaRecorderRef.current || mediaRecorderRef.current.state === "inactive") return;
-          analyser.getByteTimeDomainData(timeBins);
-          let sumSq = 0;
-          for (let i = 0; i < timeBins.length; i++) {
-            const norm = (timeBins[i] - 128) / 128;
-            sumSq += norm * norm;
-          }
-          const rms = Math.sqrt(sumSq / Math.max(1, timeBins.length));
-          const rawLevel = Math.min(1, rms * 6.5);
-          smoothLevel += ((rawLevel > 0.08 ? rawLevel : 0.08) - smoothLevel) * 0.28;
-          setWaveformLevel(smoothLevel);
-
-          const now = Date.now();
-          // 1.5s initial warm-up grace period before counting silence / triggering auto-stop
-          if (now - startedAt > 1500) {
-            if (rms > 0.018) {
-              speechFrames += 1;
-              lastSoundAt = now;
-            }
-            if ((speechFrames >= 5 && now - lastSoundAt > 2000) || now - startedAt > 30_000) {
-              try {
-                mediaRecorderRef.current.requestData?.();
-              } catch {}
-              try {
-                mediaRecorderRef.current.stop();
-              } catch {}
-              return;
-            }
-          } else if (rms > 0.018) {
-            speechFrames += 1;
-            lastSoundAt = now;
-          }
-          mediaStopRafRef.current = requestAnimationFrame(monitorVad);
-        };
-        mediaStopRafRef.current = requestAnimationFrame(monitorVad);
-      } catch {
-        setWaveformLevel(0.14);
-      }
     } catch (err: any) {
+      cleanupPcmNodes();
+      pcmStopInFlightRef.current = false;
       setIsListening(false);
       setContinuousMode(false);
       stopWaveformLoop();
       setHudState("Ready");
       options?.onVoiceError?.(`Microphone access failed: ${err?.message || err}`);
     }
-  }, [options, stopWaveformLoop]);
+  }, [cleanupPcmNodes, options, stopWaveformLoop, stopWebAudioWavCapture]);
 
   const toggleTamilListening = useCallback(() => {
-    if (isListening || (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive")) {
+    if (isListening || pcmRecordingActiveRef.current) {
       return stopDiscussionAndFinalize();
     }
 
@@ -682,9 +784,9 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
     setLiveTranscript("");
     options?.onListeningStart?.();
 
-    // Bypass Web SpeechRecognition completely on Android / Mobile WebView: use MediaRecorder + Gemini Audio directly
+    // Bypass Web SpeechRecognition completely on Android / Mobile WebView: use WebAudio PCM-to-WAV + Gemini Audio directly
     if (isMobileOrAndroid || !SpeechRec) {
-      void startMediaRecorderFallback();
+      void startWebAudioWavCapture();
       return "";
     }
 
@@ -799,13 +901,13 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
         rec.lang = "en-IN";
         return;
       }
-      // If SpeechRecognition fails without any recognized speech, automatically switch to MediaRecorder + Gemini STT
+      // If SpeechRecognition fails without any recognized speech, automatically switch to WebAudio PCM-to-WAV + Gemini STT
       if (!latestTranscriptRef.current && !finalBufferRef.current) {
         try {
           recognitionRef.current = null;
           rec.stop();
         } catch {}
-        void startMediaRecorderFallback();
+        void startWebAudioWavCapture();
       } else {
         options?.onVoiceError?.(`Mic error: ${event?.error || "Speech recognition error"}`);
       }
@@ -855,7 +957,7 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
     isListening,
     options,
     startLiveMicWaveform,
-    startMediaRecorderFallback,
+    startWebAudioWavCapture,
     stopDiscussionAndFinalize,
     stopWaveformLoop,
   ]);
@@ -915,7 +1017,7 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
         !continuousModeRef.current ||
         manualStopRef.current ||
         recognitionRef.current ||
-        (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive")
+        pcmRecordingActiveRef.current
       ) {
         return;
       }
@@ -926,7 +1028,7 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
           !continuousModeRef.current ||
           manualStopRef.current ||
           recognitionRef.current ||
-          (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive")
+          pcmRecordingActiveRef.current
         ) {
           return;
         }
@@ -940,7 +1042,7 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
             !continuousModeRef.current ||
             manualStopRef.current ||
             recognitionRef.current ||
-            (mediaRecorderRef.current && mediaRecorderRef.current.state !== "inactive")
+            pcmRecordingActiveRef.current
           ) {
             return;
           }

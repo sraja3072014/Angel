@@ -120,20 +120,99 @@ export function activateCustomProviderCard(cardId: string): AngelCustomProviderC
   return updated;
 }
 
-export function getAvailableModelsForMode(_mode: BrainRouteMode = "online"): string[] {
+export interface RoutingModelOption {
+  value: string;
+  label: string;
+  providerId: string;
+  providerName: string;
+  providerType: EndpointProviderType;
+  baseUrl: string;
+}
+
+const PROVIDER_EXTRA_MODELS: Record<string, string[]> = {
+  antigravity: ["gemini-3.5-pro", "gemini-3.1-pro-preview", "claude-sonnet-4-6"],
+  gemini: ["gemini-3.1-flash-lite", "gemini-3-flash-preview", "gemini-3.5-pro", "gemini-3-pro"],
+};
+
+export function getAvailableRoutingModelOptions(): RoutingModelOption[] {
   const providers = loadAIProviders();
-  const models = new Set<string>(["Auto"]);
+  const seen = new Set<string>(["Auto"]);
+  const options: RoutingModelOption[] = [
+    {
+      value: "Auto",
+      label: "Auto (Gemini 3.0+ Failover)",
+      providerId: "auto",
+      providerName: "Auto",
+      providerType: "gemini",
+      baseUrl: "https://generativelanguage.googleapis.com",
+    },
+  ];
+
   for (const p of providers) {
-    if (p.category === "cloud" || p.category === "router") {
-      for (const m of p.availableModels || []) {
-        if (m && (!isGeminiModelName(m) || isGemini3OrNewerModel(m))) models.add(m);
-      }
-      if (p.defaultModel && (!isGeminiModelName(p.defaultModel) || isGemini3OrNewerModel(p.defaultModel))) {
-        models.add(p.defaultModel);
-      }
+    if (p.category !== "cloud") continue;
+    const isGeminiLike = p.id === "gemini" || p.id === "antigravity";
+    const providerType: EndpointProviderType = isGeminiLike ? "gemini" : "openai_compatible";
+    const baseUrl =
+      p.endpoint && p.endpoint.startsWith("http")
+        ? p.endpoint
+        : "https://generativelanguage.googleapis.com";
+
+    const candidateModels = [
+      ...(PROVIDER_EXTRA_MODELS[p.id] || []),
+      ...(p.availableModels || []),
+      ...(p.defaultModel && p.defaultModel !== "Auto" && p.defaultModel !== "auto-smart" ? [p.defaultModel] : []),
+    ];
+
+    for (const m of candidateModels) {
+      if (!m || m === "Auto" || m === "auto-smart" || m === "auto-fast") continue;
+      if (isGeminiModelName(m) && !isGemini3OrNewerModel(m)) continue;
+      if (seen.has(m)) continue;
+      seen.add(m);
+      options.push({
+        value: m,
+        label: `${p.name} • ${m}`,
+        providerId: p.id,
+        providerName: p.name,
+        providerType,
+        baseUrl,
+      });
     }
   }
-  return Array.from(models);
+
+  try {
+    const rawCustom = localStorage.getItem("angel_custom_providers");
+    if (rawCustom) {
+      const customList = JSON.parse(rawCustom) as Array<{
+        id?: string;
+        name?: string;
+        baseUrl?: string;
+        modelName?: string;
+      }>;
+      if (Array.isArray(customList)) {
+        for (const cp of customList) {
+          const m = (cp.modelName || "").trim();
+          if (!m || seen.has(m)) continue;
+          seen.add(m);
+          options.push({
+            value: m,
+            label: `${cp.name || "Custom"} • ${m}`,
+            providerId: cp.id || "custom",
+            providerName: cp.name || "Custom",
+            providerType: "openai_compatible",
+            baseUrl: cp.baseUrl || "https://api.openai.com/v1",
+          });
+        }
+      }
+    }
+  } catch {
+    // ignore malformed custom providers
+  }
+
+  return options;
+}
+
+export function getAvailableModelsForMode(_mode: BrainRouteMode = "online"): string[] {
+  return getAvailableRoutingModelOptions().map((o) => o.value);
 }
 
 export function getDefaultModelRoutingConfig(): AngelModelRoutingConfig {

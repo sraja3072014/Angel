@@ -26,8 +26,13 @@ html, body, #root {
 }
 
 @media (max-width: 767px) {
-  body {
-    padding-top: max(env(safe-area-inset-top), 28px);
-    padding-bottom: env(safe-area-inset-bottom);
+  html,
+  body,
+  #root {
+    height: 100dvh !important;
+    max-height: 100dvh !important;
+    overflow: hidden !important;
+    display: flex !important;
+    flex-direction: column !important;
   }
 }
