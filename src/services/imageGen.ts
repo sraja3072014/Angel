@@ -9,7 +9,7 @@ function resolveGeminiImageKey(): string {
     candidates.push(...extractKeysList(loadAngelConfig().geminiKey || ""));
     candidates.push(...extractKeysList((import.meta as any).env?.VITE_GEMINI_API_KEY || ""));
   } catch {}
-  return candidates.map((k) => k.trim()).find((k) => k.startsWith("AIza") && k.length >= 20) || "";
+  return candidates.map((k) => k.trim()).find((k) => k.length > 0) || "";
 }
 
 export interface GeneratedImageResult {

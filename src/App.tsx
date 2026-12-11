@@ -40,6 +40,7 @@ import {
   Wrench,
   Settings,
   Download,
+  Loader2,
 } from "lucide-react";
 import "./App.css";
 import {
@@ -156,116 +157,6 @@ interface ChatMessage {
   generatedImageUrl?: string;
   generatedImagePrompt?: string;
   suggestedTools?: { id: AnyCraftToolId; label: string }[];
-}
-
-async function enhanceImageCanvas(
-  dataUrl: string,
-  mode: "colorize" | "4k",
-  intensityLevel = 1,
-  brightnessDelta = 0
-): Promise<string> {
-  const level = Math.max(1, Math.min(3, intensityLevel));
-  return new Promise((resolve, reject) => {
-    const img = new window.Image();
-    img.onload = () => {
-      try {
-        const scale = mode === "4k" ? 2 : 1.5;
-        const maxDim = 2560;
-        const rawW = Math.round(img.naturalWidth * scale);
-        const rawH = Math.round(img.naturalHeight * scale);
-        const clampRatio = Math.min(1, maxDim / Math.max(rawW, rawH, 1));
-        const targetW = Math.max(1, Math.round(rawW * clampRatio));
-        const targetH = Math.max(1, Math.round(rawH * clampRatio));
-
-        const canvas = document.createElement("canvas");
-        canvas.width = targetW;
-        canvas.height = targetH;
-        const ctx = canvas.getContext("2d");
-        if (!ctx) {
-          reject(new Error("Canvas 2D context unavailable"));
-          return;
-        }
-        ctx.imageSmoothingEnabled = true;
-        ctx.imageSmoothingQuality = "high";
-        const satBoost = mode === "colorize" ? 1.28 + (level - 1) * 0.22 : 1.18 + (level - 1) * 0.14;
-        const contrastBoost = 1.12 + (level - 1) * 0.06;
-        const brightVal = Math.max(0.75, Math.min(1.3, 1.02 + brightnessDelta));
-        ctx.filter = `contrast(${contrastBoost.toFixed(2)}) saturate(${satBoost.toFixed(2)}) brightness(${brightVal.toFixed(2)})`;
-        ctx.drawImage(img, 0, 0, targetW, targetH);
-
-        if (mode === "colorize") {
-          const imgData = ctx.getImageData(0, 0, targetW, targetH);
-          const d = imgData.data;
-          const strength = 0.85 + (level - 1) * 0.35; // 0.85 -> 1.20 -> 1.55
-          for (let i = 0; i < d.length; i += 4) {
-            const r = d[i];
-            const g = d[i + 1];
-            const b = d[i + 2];
-            const lum = 0.299 * r + 0.587 * g + 0.114 * b;
-            const sat = Math.max(r, g, b) - Math.min(r, g, b);
-            // Deep black-point contrast S-curve
-            const stretched = Math.max(0, Math.min(255, (lum - 128) * (1.06 + (level - 1) * 0.05) + 128));
-
-            if (sat < 18) {
-              // Multi-zone natural color mapping for B&W / low-chroma pixels
-              const pxIndex = i >> 2;
-              const yNorm = Math.floor(pxIndex / targetW) / Math.max(1, targetH);
-              let nr = stretched;
-              let ng = stretched;
-              let nb = stretched;
-
-              if (stretched > 188) {
-                // Highlights: bright sky/ivory daylight
-                nr = stretched * (1.02 + 0.02 * strength);
-                ng = stretched * 1.01;
-                nb = stretched * (0.97 + (yNorm < 0.35 ? 0.07 * strength : 0));
-              } else if (stretched > 118) {
-                // Mid-high luminance: natural warm skin & daylight tones
-                nr = stretched * (1 + 0.17 * strength);
-                ng = stretched * (1 + 0.03 * strength);
-                nb = stretched * (1 - 0.14 * strength);
-              } else if (stretched > 55) {
-                // Lower-mid luminance: rich vibrant fabric / foliage hues
-                if (yNorm > 0.55) {
-                  // Lower frame garments/objects: rich royal-teal / warm crimson vibrancy
-                  nr = stretched * (1 - 0.06 * strength);
-                  ng = stretched * (1 + 0.08 * strength);
-                  nb = stretched * (1 + 0.18 * strength);
-                } else {
-                  // Upper-mid background/foliage: natural emerald-warmth
-                  nr = stretched * (1 + 0.05 * strength);
-                  ng = stretched * (1 + 0.12 * strength);
-                  nb = stretched * (1 - 0.08 * strength);
-                }
-              } else {
-                // Deep shadows: crisp cool black-point anchor
-                nr = stretched * 0.92;
-                ng = stretched * 0.96;
-                nb = stretched * (1.05 + 0.05 * strength);
-              }
-
-              d[i] = Math.max(0, Math.min(255, Math.round(nr)));
-              d[i + 1] = Math.max(0, Math.min(255, Math.round(ng)));
-              d[i + 2] = Math.max(0, Math.min(255, Math.round(nb)));
-            } else if (level > 1) {
-              // Boost chroma on already-colored pixels on progressive passes
-              const chromaBoost = 1 + (level - 1) * 0.25;
-              d[i] = Math.max(0, Math.min(255, Math.round(lum + (r - lum) * chromaBoost)));
-              d[i + 1] = Math.max(0, Math.min(255, Math.round(lum + (g - lum) * chromaBoost)));
-              d[i + 2] = Math.max(0, Math.min(255, Math.round(lum + (b - lum) * chromaBoost)));
-            }
-          }
-          ctx.putImageData(imgData, 0, 0);
-        }
-
-        resolve(canvas.toDataURL("image/png"));
-      } catch (err) {
-        reject(err);
-      }
-    };
-    img.onerror = () => reject(new Error("Failed to load uploaded image"));
-    img.src = dataUrl;
-  });
 }
 
 const brain = new CloudBrainService();
@@ -553,7 +444,9 @@ export default function App() {
     typeof window !== "undefined" ? window.innerWidth < 768 || /android/i.test(navigator.userAgent) : false
   );
   const [mobileNavTab, setMobileNavTab] = useState<"chat" | "voice" | "tools" | "settings">("chat");
+  const [showMobileVoiceOverlay, setShowMobileVoiceOverlay] = useState(false);
   const [visionHudResult, setVisionHudResult] = useState<VisionFixResult | null>(null);
+  const mobileScreenInputRef = useRef<HTMLInputElement>(null);
   const [pendingWhatsappConfirm, setPendingWhatsappConfirm] = useState<{
     recipient: string;
     message: string;
@@ -789,17 +682,20 @@ export default function App() {
       let outputUrl = "";
       let usedEngine = "Canvas HD Studio";
       if (creativeStudio.uploadedDataUrl) {
-        const mode: "colorize" | "4k" =
-          /color|கலர்|true colorize/i.test(`${creativeStudio.prompt} ${creativeStudio.sizeOption}`)
-            ? "colorize"
-            : "4k";
-        outputUrl = await enhanceImageCanvas(
-          creativeStudio.uploadedDataUrl,
-          mode,
-          creativeStudio.colorIntensityLevel || 1,
-          creativeStudio.brightnessDelta || 0
-        );
-        usedEngine = mode === "colorize" ? `Canvas Colorize HD L${creativeStudio.colorIntensityLevel || 1}` : "Canvas 4K Upscaler";
+        const toolId: AnyCraftToolId =
+          creativeStudio.kind === "flex"
+            ? "anycraft-poster"
+            : /4k|upscale/i.test(`${creativeStudio.prompt} ${creativeStudio.sizeOption}`)
+            ? "anycraft-upscale"
+            : "anycraft-colorize";
+        const result = await runAnyCraftTool(toolId, {
+          prompt: studioPrompt,
+          sourceImageDataUrl: creativeStudio.uploadedDataUrl,
+          intensityLevel: creativeStudio.colorIntensityLevel || 1,
+          brightnessDelta: creativeStudio.brightnessDelta || 0,
+        });
+        outputUrl = result.imageUrl;
+        usedEngine = result.usedEngine;
       } else {
         const generated = await generatePosterOrImage(studioPrompt);
         outputUrl = generated.imageUrl;
@@ -951,24 +847,56 @@ export default function App() {
             onClick={handleCreativeStudioGenerate}
             className="inline-flex items-center gap-1.5 px-3.5 py-1.5 rounded-xl bg-cyan-500/25 hover:bg-cyan-500/35 disabled:opacity-50 border border-cyan-400/50 text-xs font-bold text-cyan-100 transition cursor-pointer"
           >
-            <Sparkles size={13} />
+            {creativeStudio.generating ? (
+              <Loader2 size={13} className="animate-spin text-cyan-200" />
+            ) : (
+              <Sparkles size={13} />
+            )}
             <span>
               {creativeStudio.generating
-                ? "Generating..."
+                ? creativeStudio.kind === "photo"
+                  ? "Colorizing & Enhancing Photo..."
+                  : "Generating Design..."
                 : creativeStudio.kind === "photo"
                 ? "Enhance / Colorize"
                 : "Generate Design"}
             </span>
           </button>
           {creativeStudio.generatedImageUrl && (
-            <a
-              href={creativeStudio.generatedImageUrl}
-              download={`angel_studio_${Date.now()}.png`}
-              className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-xs font-bold text-emerald-200 transition"
-            >
-              <Download size={13} />
-              <span>Download PNG</span>
-            </a>
+            <>
+              <a
+                href={creativeStudio.generatedImageUrl}
+                download={`angel_studio_${Date.now()}.png`}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-emerald-500/20 hover:bg-emerald-500/30 border border-emerald-400/40 text-xs font-bold text-emerald-200 transition"
+              >
+                <Download size={13} />
+                <span>Download</span>
+              </a>
+              <button
+                type="button"
+                onClick={() => {
+                  const outUrl = creativeStudio.generatedImageUrl;
+                  if (!outUrl) return;
+                  setMessages((prev) => [
+                    ...prev,
+                    {
+                      id: `assistant_studio_share_${Date.now()}`,
+                      role: "assistant",
+                      text: `Here is your ${creativeStudio.kind === "photo" ? "Colorized & Enhanced Photo" : "Studio Design"} (${creativeStudio.colorOption} • ${creativeStudio.sizeOption}).`,
+                      actionExecuted: "Creative Studio Output",
+                      generatedImageUrl: outUrl,
+                      generatedImagePrompt: creativeStudio.prompt,
+                      timestamp: new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" }),
+                    },
+                  ]);
+                  setCreativeStudio(null);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-xl bg-cyan-500/20 hover:bg-cyan-500/30 border border-cyan-400/40 text-xs font-bold text-cyan-200 transition cursor-pointer"
+              >
+                <Send size={13} />
+                <span>Send to Chat</span>
+              </button>
+            </>
           )}
         </div>
 
@@ -986,10 +914,12 @@ export default function App() {
             )}
             {creativeStudio.generatedImageUrl && (
               <div className="space-y-1">
-                <div className="text-[10px] font-bold uppercase text-cyan-300">Studio Output</div>
+                <div className="text-[10px] font-bold uppercase text-cyan-300">
+                  {creativeStudio.kind === "photo" ? "Colorized Result" : "Studio Output"}
+                </div>
                 <img
                   src={creativeStudio.generatedImageUrl}
-                  alt="Studio output"
+                  alt="Colorized result"
                   className="w-full max-h-48 object-contain rounded-xl border border-cyan-400/30 bg-black/40"
                 />
               </div>
@@ -1335,9 +1265,28 @@ export default function App() {
         .replace(/(இரவு|மாலை|மதியம்|காலை)\s+(காலை|மதியம்|மாலை|இரவு|நள்ளிரவு|அதிகாலை|பிற்பகல்)/g, "$1")
         .trim();
       if (!cleanUser) return;
-      // Route action/studio/vision voice commands through handleSendMessage so tools still execute
+      const timeOverride = tryHandleLocalTimeOrDate(cleanUser);
+      if (timeOverride.handled) {
+        const ts = new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
+        lastVoiceDraftRef.current = "";
+        setMessages((prev) => [
+          ...prev,
+          { id: `user_v_${Date.now()}`, role: "user", text: cleanUser, timestamp: ts },
+          { id: `assistant_v_${Date.now() + 1}`, role: "assistant", text: timeOverride.reply, timestamp: ts },
+        ]);
+        if (!voiceMuted) {
+          voiceRef.current?.speak(timeOverride.reply, () => setSpeaking(true), () => {
+            setSpeaking(false);
+            rearmAfterTts();
+          });
+        } else {
+          rearmAfterTts();
+        }
+        return;
+      }
+      // Route action/studio/vision/live-search voice commands through handleSendMessage so tools & Google Search execute
       const looksLikeActionCmd =
-        /ஸ்கிரீன்|திரையை|பிளக்ஸ்|போஸ்டர்|கலர்\s*போட்டோ|4k|whatsapp|வால்யூம்|பிரைட்னஸ்|சினிமா|\b(screen|colorize|poster|whatsapp|volume|brightness|youtube|open)\b/i.test(
+        /ஸ்கிரீன்|திரையை|பிளக்ஸ்|போஸ்டர்|கலர்\s*போட்டோ|4k|whatsapp|வால்யூம்|பிரைட்னஸ்|சினிமா|செய்தி|நியூஸ்|வானிலை|இன்றைய|\b(screen|screen\s*paaru|colorize|color\s*photo|restore|enhance|poster|whatsapp|volume|brightness|youtube|open|news|weather|climate|forecast|score|price|latest|today|headline|ok\s*do\s*it|do\s*it)\b/i.test(
           cleanUser
         );
       if (looksLikeActionCmd || !cleanReply) {
@@ -1524,7 +1473,7 @@ export default function App() {
     if (
       !isUiScreenEditCmd &&
       (isCursorVision ||
-        /ஸ்கிரீன்ல\s*என்ன\s*தெரியுது|திரையைப்\s*பார்|பிரவுசர்\s*விண்டோ(?:வைப்\s*பார்|\s*ஷேர்)?|இந்த\s*ஸ்கிரீனைப்\s*பார்|இந்த கோடு எரரைச் சரிசெய்|\b(look at (?:my )?screen|check (?:my )?screen|fix this error|explain this screen|what is on my screen)\b/i.test(
+        /ஸ்கிரீன்ல\s*என்ன\s*தெரியுது|திரையைப்\s*பார்|பிரவுசர்\s*விண்டோ(?:வைப்\s*பார்|\s*ஷேர்)?|இந்த\s*ஸ்கிரீனைப்\s*பார்|இந்த கோடு எரரைச் சரிசெய்|\b(look at (?:my )?(?:mobile )?screen|see (?:my )?(?:mobile )?screen|view (?:my )?(?:mobile )?screen|check (?:my )?(?:mobile )?screen|screen\s*paaru|fix this error|explain this screen|what is on my screen)\b/i.test(
           prompt
         ))
     ) {
@@ -1539,6 +1488,11 @@ export default function App() {
       try {
         recordContextFromPrompt("vision", prompt);
         const memCtx = formatSharedMemoryPrompt();
+        if (!screenB64 && (isMobileViewport || isAndroidPlatform)) {
+          setIsProcessing(false);
+          await handleScreenVision();
+          return;
+        }
         const b64 = screenB64 || (await invoke<string>("capture_screen_base64"));
         const visionPrompt = isCursorVision
           ? `${memCtx ? `${memCtx}\n\n` : ""}${prompt}\n\n[Cursor Focus Instruction: Focus specifically on the UI element, text, error, or content directly under or around the mouse cursor on the captured screen and explain it clearly.]`
@@ -1682,9 +1636,18 @@ export default function App() {
     }
 
     // Proactive AnyCraft Suggestion Confirmation ("ஆமா பண்ணு", "ஓகே", "கலர் பண்ணு", "yes")
-    if (
+    // Guarded strictly so generic confirmations ("Ok do it") after news/browser replies NEVER hijack into AnyCraft Studio.
+    const lastAssistantMsg = [...messages].reverse().find((m) => m.role === "assistant");
+    const isAnyCraftFollowup = Boolean(
       pendingAnyCraftSuggestion &&
-      /^(ஆமா(\s*பண்ணு)?|சரி(\s*பண்ணு)?|ஓகே|பண்ணு|கலர்\s*பண்ணு|yes|ok|okay|do\s*it|sure)$/i.test(
+        (creativeStudio?.active ||
+          pendingAttachment?.dataUrl ||
+          lastAssistantMsg?.actionExecuted === "AnyCraft Smart Suggestion")
+    );
+    if (
+      isAnyCraftFollowup &&
+      pendingAnyCraftSuggestion &&
+      /^(ஆமா(\s*பண்ணு)?|சரி(\s*பண்ணு)?|ஓகே|பண்ணு|கலர்\s*பண்ணு|yes|ok|okay|do\s*it|ok\s*do\s*it|sure)$/i.test(
         prompt.trim()
       )
     ) {
@@ -1700,6 +1663,9 @@ export default function App() {
         intensityLevel: 1,
       });
       return;
+    }
+    if (pendingAnyCraftSuggestion) {
+      setPendingAnyCraftSuggestion(null);
     }
 
     // Phase 3 Conversational Intent Router: Interactive 3D Creative Studio (Desktop) / Lightweight Studio Card (Mobile)
@@ -2805,15 +2771,49 @@ NEVER produce any Python (.py) code or dependencies.`;
     setMicErrorMessage(null);
   };
 
-  // Screen Vision AI uses native capture because WebView2 screen sharing is unreliable.
+  // Screen Vision AI: Desktop uses native Rust capture; Mobile/Android tries getDisplayMedia then screenshot/camera picker fallback.
   const handleScreenVision = async () => {
+    const prompt = "Look at my screen right now. Explain what is visible and summarize any open dialogs or errors.";
+    if (isMobileViewport || isAndroidPlatform) {
+      try {
+        if (navigator.mediaDevices && typeof navigator.mediaDevices.getDisplayMedia === "function") {
+          const stream = await navigator.mediaDevices.getDisplayMedia({ video: true });
+          try {
+            const video = document.createElement("video");
+            video.srcObject = stream;
+            video.muted = true;
+            await video.play();
+            const canvas = document.createElement("canvas");
+            canvas.width = video.videoWidth || 1280;
+            canvas.height = video.videoHeight || 720;
+            const ctx = canvas.getContext("2d");
+            if (ctx) {
+              ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+              const dataUrl = canvas.toDataURL("image/jpeg", 0.85);
+              const base64 = dataUrl.split(",")[1] || "";
+              if (base64) {
+                await handleSendMessage(prompt, base64);
+                return;
+              }
+            }
+          } finally {
+            stream.getTracks().forEach((t) => t.stop());
+          }
+        }
+      } catch {
+        // Android WebView commonly blocks getDisplayMedia; fall through to screenshot/camera picker
+      }
+      setMicErrorMessage("Pick a screenshot or camera frame to analyze with Angel Screen Vision.");
+      mobileScreenInputRef.current?.click();
+      return;
+    }
+
     try {
       const cleanB64 = (await invoke<string>("capture_screen_base64")).trim();
       if (!cleanB64 || cleanB64.length % 4 !== 0 || !cleanB64.startsWith("/9j/") ||
           !/^[A-Za-z0-9+/]+={0,2}$/.test(cleanB64)) {
         throw new Error("Native screen capture did not return a valid JPEG base64 image.");
       }
-      const prompt = "Look at my screen right now. Explain what is visible and summarize any open dialogs or errors.";
       await handleSendMessage(prompt, cleanB64);
     } catch (err: any) {
       setMicErrorMessage(`Screen Vision error: ${err?.message || err}`);
@@ -3036,7 +3036,7 @@ NEVER produce any Python (.py) code or dependencies.`;
         )}
 
         {/* CENTER WORKSPACE BODY */}
-        <main className={`flex-1 overflow-hidden flex flex-col ${workspaceMode === "workshop" ? "p-3 sm:p-5" : "px-0 pt-2 pb-1 justify-between"}`}>
+        <main className={`flex-1 min-h-0 overflow-hidden flex flex-col ${workspaceMode === "workshop" ? "p-3 sm:p-5" : "px-0 pt-2 pb-1 justify-between"}`}>
           {workspaceMode === "workshop" ? (
             <div className="w-full h-full flex flex-col min-h-0 gap-3 animate-in fade-in zoom-in-95 duration-200">
               {/* Unified 3D Workshop Sub-Tabs: 3D Viewport | Tools | Satellite Map | Team */}
@@ -3342,7 +3342,7 @@ NEVER produce any Python (.py) code or dependencies.`;
                 </div>
               ) : (
                 /* CASE B: Full-Viewport Width Invisible Scroll Container */
-                <div className="w-full flex-1 overflow-y-auto px-4 py-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                <div className="w-full flex-1 min-h-0 overflow-y-auto px-4 py-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                   <div className="max-w-3xl w-full mx-auto space-y-4 pb-4">
                     {messages.map((msg, idx) => (
                       <MemoizedChatMessage
@@ -3572,6 +3572,32 @@ NEVER produce any Python (.py) code or dependencies.`;
                     e.target.value = "";
                   }}
                 />
+                <input
+                  ref={mobileScreenInputRef}
+                  type="file"
+                  accept="image/*"
+                  className="hidden"
+                  onChange={(e) => {
+                    const file = e.target.files?.[0];
+                    if (file) {
+                      const reader = new FileReader();
+                      reader.onload = () => {
+                        if (typeof reader.result === "string") {
+                          const rawB64 = reader.result.split(",")[1] || "";
+                          if (rawB64) {
+                            setMicErrorMessage(null);
+                            void handleSendMessage(
+                              "Look at this mobile screenshot/image right now. Explain what is visible and summarize any open dialogs or errors.",
+                              rawB64
+                            );
+                          }
+                        }
+                      };
+                      reader.readAsDataURL(file);
+                    }
+                    e.target.value = "";
+                  }}
+                />
 
                   <button
                     onClick={handleScreenVision}
@@ -3748,6 +3774,83 @@ NEVER produce any Python (.py) code or dependencies.`;
             </div>
         </main>
 
+        {/* MOBILE HANDS-FREE VOICE TAB OVERLAY */}
+        {isMobileViewport && showMobileVoiceOverlay && (
+          <div className="mx-3 mb-2 rounded-2xl bg-slate-950/90 border border-cyan-400/35 backdrop-blur-2xl p-4 space-y-3 shadow-2xl z-30 shrink-0">
+            <div className="flex items-center justify-between">
+              <div className="flex items-center gap-2">
+                <Mic size={16} className="text-cyan-300" />
+                <span className="text-xs font-extrabold text-white">Hands-Free Voice &amp; Quick Mic</span>
+              </div>
+              <button
+                type="button"
+                onClick={() => setShowMobileVoiceOverlay(false)}
+                className="px-2 py-0.5 rounded-lg bg-white/10 text-[11px] text-slate-300 hover:text-white"
+              >
+                Close
+              </button>
+            </div>
+
+            <div className="flex items-center justify-between gap-2 px-3 py-2 rounded-xl bg-black/40 border border-white/10">
+              <div>
+                <div className="text-[11px] font-bold text-slate-200">Continuous Hands-Free Loop</div>
+                <div className="text-[10px] text-slate-400">
+                  Auto-resumes listening after Angel finishes speaking
+                </div>
+              </div>
+              <button
+                type="button"
+                onClick={() => setContinuousMode(!continuousMode)}
+                className={`px-3 py-1 rounded-full text-[11px] font-bold border transition ${
+                  continuousMode
+                    ? "bg-emerald-500/25 border-emerald-400 text-emerald-200"
+                    : "bg-white/5 border-white/15 text-slate-300"
+                }`}
+              >
+                {continuousMode ? "ON" : "OFF"}
+              </button>
+            </div>
+
+            <div className="space-y-1.5">
+              <div className="flex items-center justify-between text-[10.5px] text-slate-300">
+                <span>Live Mic Level ({mainVoiceState})</span>
+                <span className="font-mono text-cyan-300">{Math.round(mainWaveformLevel * 100)}%</span>
+              </div>
+              <div className="w-full h-2 rounded-full bg-slate-900 border border-white/10 overflow-hidden">
+                <div
+                  className="h-full bg-gradient-to-r from-emerald-400 to-cyan-400 transition-all duration-100"
+                  style={{ width: `${mainVoiceListening ? Math.max(8, Math.round(mainWaveformLevel * 100)) : 0}%` }}
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleToggleMicrophone}
+                className={`flex-1 py-2.5 rounded-xl font-bold text-xs flex items-center justify-center gap-2 transition ${
+                  mainVoiceListening || listening
+                    ? "bg-rose-500/85 text-white shadow-lg shadow-rose-500/30"
+                    : "bg-cyan-500 text-slate-950 shadow-lg shadow-cyan-500/25"
+                }`}
+              >
+                {mainVoiceListening || listening ? <Square size={14} fill="currentColor" /> : <Mic size={15} />}
+                <span>{mainVoiceListening || listening ? "Stop Listening" : "Start Hands-Free Talk"}</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  setShowMobileVoiceOverlay(false);
+                  setActiveModal({ type: "menu", tab: "avatar_voice" });
+                }}
+                className="px-3 py-2.5 rounded-xl bg-white/10 border border-white/15 text-[11px] font-bold text-slate-200 hover:text-white"
+              >
+                Audio Boost
+              </button>
+            </div>
+          </div>
+        )}
+
         {/* MOBILE BOTTOM NAVIGATION BAR */}
         {isMobileViewport && (
           <nav
@@ -3758,6 +3861,7 @@ NEVER produce any Python (.py) code or dependencies.`;
               type="button"
               onClick={() => {
                 setMobileNavTab("chat");
+                setShowMobileVoiceOverlay(false);
                 setWorkspaceMode("chat");
               }}
               className={`flex flex-col items-center justify-center py-1.5 rounded-xl text-[11px] font-semibold transition ${
@@ -3771,18 +3875,18 @@ NEVER produce any Python (.py) code or dependencies.`;
               type="button"
               onClick={() => {
                 setMobileNavTab("voice");
-                handleToggleMicrophone();
+                setShowMobileVoiceOverlay((prev) => !prev);
               }}
               className={`flex flex-col items-center justify-center py-1.5 rounded-xl text-[11px] font-semibold transition ${
                 mainVoiceListening || listening
                   ? "text-rose-300 bg-rose-500/20 ring-1 ring-rose-500/60"
-                  : mobileNavTab === "voice"
+                  : mobileNavTab === "voice" || showMobileVoiceOverlay
                     ? "text-cyan-300 bg-cyan-500/15"
                     : "text-slate-400 hover:text-white"
               }`}
             >
               <Mic size={18} className={mainVoiceListening || listening ? "animate-pulse text-rose-400" : ""} />
-              <span className="mt-0.5">{mainVoiceListening || listening ? "Stop" : "Voice"}</span>
+              <span className="mt-0.5">{mainVoiceListening || listening ? "Listening" : "Voice"}</span>
             </button>
             <button
               type="button"

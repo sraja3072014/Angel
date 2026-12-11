@@ -446,7 +446,7 @@ export function MenuControlCenterWindow({
   const [systemPrompt, setSystemPrompt] = useState<string>(() => {
     return (
       localStorage.getItem("angel_custom_system_prompt") ||
-      "You are Angel AI, an ultra-fast, sovereign Windows 11 desktop AI companion created by Subramaniam Raja. Be helpful, concise, execute system actions via [ACTION:TAG|PARAM], and respond bilingually in Tamil, English, and Tanglish."
+      "You are Angel AI, an ultra-fast, sovereign cross-platform AI companion (Android Mobile & Desktop) created by Subramaniam Raja. Be helpful, concise, adapt to the user's current device, and respond bilingually in Tamil, English, and Tanglish."
     );
   });
   const [testingId, setTestingId] = useState<string | null>(null);
@@ -869,12 +869,14 @@ export function MenuControlCenterWindow({
   const [micTestLevel, setMicTestLevel] = useState<number>(0);
   const micTestStreamRef = useRef<MediaStream | null>(null);
   const micTestRafRef = useRef<number>(0);
+  const micTestGainRef = useRef<GainNode | null>(null);
 
   const stopMicTest = () => {
     if (micTestRafRef.current) {
       cancelAnimationFrame(micTestRafRef.current);
       micTestRafRef.current = 0;
     }
+    micTestGainRef.current = null;
     if (micTestStreamRef.current) {
       micTestStreamRef.current.getTracks().forEach((t) => t.stop());
       micTestStreamRef.current = null;
@@ -894,9 +896,13 @@ export function MenuControlCenterWindow({
       const Ctx = window.AudioContext || (window as any).webkitAudioContext;
       const ctx = new Ctx();
       const src = ctx.createMediaStreamSource(stream);
+      const gainNode = ctx.createGain();
+      gainNode.gain.value = (voiceConfig.micInputGain ?? 130) / 100;
+      micTestGainRef.current = gainNode;
       const analyser = ctx.createAnalyser();
       analyser.fftSize = 128;
-      src.connect(analyser);
+      src.connect(gainNode);
+      gainNode.connect(analyser);
       const bins = new Uint8Array(analyser.frequencyBinCount);
       setMicTestActive(true);
       const tick = () => {
@@ -3915,6 +3921,94 @@ export function MenuControlCenterWindow({
                         </span>
                       </button>
                     ))}
+                  </div>
+
+                  {/* Audio & Volume Adjustment Sub-Section */}
+                  <div className="rounded-xl bg-black/30 border border-white/10 p-3.5 space-y-3">
+                    <div className="flex items-center justify-between gap-2">
+                      <div>
+                        <div className="text-xs font-bold text-cyan-200 flex items-center gap-1.5">
+                          <Volume2 size={14} className="text-cyan-400" />
+                          <span>4. Audio &amp; Volume Boost (Speaker &amp; Mic Controls)</span>
+                        </div>
+                        <div className="text-[10.5px] text-slate-400">
+                          Boost speaker clarity (Web Audio GainNode up to 200%) &amp; microphone pickup sensitivity
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={handlePreviewVoice}
+                        className="px-2.5 py-1 rounded-lg bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-[10.5px] font-bold flex items-center gap-1 shrink-0 transition"
+                      >
+                        <Volume2 size={12} />
+                        <span>Test Speaker Boost</span>
+                      </button>
+                    </div>
+
+                    <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-semibold text-slate-200">Angel Voice Output Boost</span>
+                          <span className="font-mono text-cyan-300 font-bold">
+                            {voiceConfig.voiceOutputBoost ?? 160}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={50}
+                          max={200}
+                          step={5}
+                          value={voiceConfig.voiceOutputBoost ?? 160}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            setVoiceConfig((prev) => {
+                              const next = { ...prev, voiceOutputBoost: val };
+                              saveAngelVoiceConfig(next);
+                              return next;
+                            });
+                          }}
+                          className="w-full accent-cyan-400 cursor-pointer"
+                        />
+                        <div className="flex justify-between text-[9.5px] text-slate-500">
+                          <span>50%</span>
+                          <span>160% (Default)</span>
+                          <span>200%</span>
+                        </div>
+                      </div>
+
+                      <div className="space-y-1">
+                        <div className="flex items-center justify-between text-[11px]">
+                          <span className="font-semibold text-slate-200">Microphone Input Gain</span>
+                          <span className="font-mono text-emerald-300 font-bold">
+                            {voiceConfig.micInputGain ?? 130}%
+                          </span>
+                        </div>
+                        <input
+                          type="range"
+                          min={50}
+                          max={200}
+                          step={5}
+                          value={voiceConfig.micInputGain ?? 130}
+                          onChange={(e) => {
+                            const val = Number(e.target.value);
+                            if (micTestGainRef.current) {
+                              micTestGainRef.current.gain.value = val / 100;
+                            }
+                            setVoiceConfig((prev) => {
+                              const next = { ...prev, micInputGain: val };
+                              saveAngelVoiceConfig(next);
+                              return next;
+                            });
+                          }}
+                          className="w-full accent-emerald-400 cursor-pointer"
+                        />
+                        <div className="flex justify-between text-[9.5px] text-slate-500">
+                          <span>50%</span>
+                          <span>130% (Default)</span>
+                          <span>200%</span>
+                        </div>
+                      </div>
+                    </div>
                   </div>
 
                   <div className="flex flex-wrap items-center gap-3 pt-1">

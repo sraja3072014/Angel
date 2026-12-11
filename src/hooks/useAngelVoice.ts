@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
-import { angelVoice } from "../services/voiceEngine";
+import { angelVoice, loadAngelVoiceConfig } from "../services/voiceEngine";
 import { AngelTamilLiveClient, GoogleLiveStatus, isGoogleLiveModeEnabled, setGoogleLiveModeEnabled, TamilLiveProposal } from "../services/angelTamilLive";
 
 const TANGLISH_TECH_MAP: Array<[RegExp, string]> = [
@@ -213,6 +213,9 @@ async function processAudioBlobWithGemini(
                 parts: [
                   {
                     text:
+                      "You are Angel AI, Raja's personal Android mobile & cross-platform AI assistant (never claim you only operate on Windows 11 desktop). " +
+                      `CURRENT DEVICE DATE & TIME: ${new Date().toLocaleString()} (24h hour=${new Date().getHours()}). ` +
+                      "If asked for time, use ONLY the exact current device time above (04:00-11:59=kaalai/காலை, 12:00-15:59=madhiyam/மதியம், 16:00-18:59=maalai/மாலை, 19:00-03:59=iravu/இரவு). " +
                       "Context: The assistant's name is Angel (ஏஞ்சல்). When the user says Angel or ஏஞ்சல் in Tamil, Tanglish, or English (for example 'Angel ippo time ennachu'), always transcribe it accurately as 'Angel' or 'ஏஞ்சல்' — never as 'Jerry'. " +
                       "Listen to the user's Tamil/English/Tanglish speech, write what they asked, and answer naturally in the same language. " +
                       'Reply STRICTLY as JSON with two keys: {"transcript":"<exact user speech>","reply":"<your helpful 1-4 sentence answer in the same language>"}. ' +
@@ -314,6 +317,7 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
   const pcmSampleRateRef = useRef<number>(48000);
   const pcmProcessorRef = useRef<ScriptProcessorNode | null>(null);
   const pcmSourceRef = useRef<MediaStreamAudioSourceNode | null>(null);
+  const pcmMicGainRef = useRef<GainNode | null>(null);
   const pcmSilentGainRef = useRef<GainNode | null>(null);
   const pcmAudioCtxRef = useRef<AudioContext | null>(null);
   const pcmStreamRef = useRef<MediaStream | null>(null);
@@ -597,6 +601,10 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
     } catch {}
     pcmSourceRef.current = null;
     try {
+      pcmMicGainRef.current?.disconnect();
+    } catch {}
+    pcmMicGainRef.current = null;
+    try {
       pcmSilentGainRef.current?.disconnect();
     } catch {}
     pcmSilentGainRef.current = null;
@@ -697,11 +705,19 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
       pcmSampleRateRef.current = ctx.sampleRate || 48000;
 
       const source = ctx.createMediaStreamSource(stream);
+      const micGainNode = ctx.createGain();
+      const storedMicGainPct = Number(localStorage.getItem("angel_mic_input_gain"));
+      const micGainPct =
+        Number.isFinite(storedMicGainPct) && storedMicGainPct >= 50
+          ? Math.min(200, storedMicGainPct)
+          : Math.max(50, Math.min(200, loadAngelVoiceConfig().micInputGain ?? 130));
+      micGainNode.gain.value = micGainPct / 100;
       const processor = ctx.createScriptProcessor(4096, 1, 1);
       const silentGain = ctx.createGain();
       silentGain.gain.value = 0;
 
       pcmSourceRef.current = source;
+      pcmMicGainRef.current = micGainNode;
       pcmProcessorRef.current = processor;
       pcmSilentGainRef.current = silentGain;
       pcmRecordingActiveRef.current = true;
@@ -741,7 +757,8 @@ export function useAngelVoice(options?: UseAngelVoiceOptions) {
         }
       };
 
-      source.connect(processor);
+      source.connect(micGainNode);
+      micGainNode.connect(processor);
       processor.connect(silentGain);
       silentGain.connect(ctx.destination);
 

@@ -79,7 +79,7 @@ function resolveGeminiKey(): string {
     candidates.push(...extractKeysList(loadAngelConfig().geminiKey || ""));
     candidates.push(...extractKeysList((import.meta as any).env?.VITE_GEMINI_API_KEY || ""));
   } catch {}
-  return candidates.map((k) => k.trim()).find((k) => k.startsWith("AIza") && k.length >= 20) || "";
+  return candidates.map((k) => k.trim()).find((k) => k.length > 0) || "";
 }
 
 /**
@@ -137,7 +137,7 @@ async function callGeminiNativeImageEditor(
   const apiKey = resolveGeminiKey();
   if (!apiKey) {
     throw new Error(
-      "Google Gemini API Key (AIza...) கட்டமைக்கப்படவில்லை. Menu -> AI Brain-ல் உங்கள் Gemini API Key-ஐ உள்ளிடவும்."
+      "Google Gemini API Key கட்டமைக்கப்படவில்லை. Menu -> AI Brain-ல் உங்கள் Gemini API Key-ஐ உள்ளிடவும்."
     );
   }
 
@@ -376,10 +376,11 @@ export async function runAnyCraftTool(
     throw new Error("இந்த AnyCraft டூலை இயக்க முதலில் ஒரு புகைப்படத்தை அப்லோட் செய்யவும்.");
   }
 
+  const styleHint = options.prompt?.trim() ? ` Additional style & format instructions: ${options.prompt.trim()}.` : "";
   const editPrompts: Record<"anycraft-colorize" | "anycraft-upscale" | "anycraft-bg-remove", string> = {
-    "anycraft-colorize": `Colorize and restore this black-and-white/vintage photo into rich, natural full color (Enhancement Level ${level}/3). Apply realistic warm skin tones, vibrant natural clothing/fabric colors, sharp facial clarity, scratch/noise removal, and balanced studio lighting while preserving the exact person and composition.`,
-    "anycraft-upscale": `Upscale and restore this photo to 4K Ultra HD clarity (Level ${level}/3): sharpen fine facial and fabric details, remove compression noise, blur, and scratches, and balance dynamic range without altering the subject.`,
-    "anycraft-bg-remove": `Remove the cluttered background from this photo and place the subject on a clean, modern dark-slate studio backdrop with soft rim lighting. Preserve the subject edges cleanly.`,
+    "anycraft-colorize": `Colorize and restore this black-and-white/vintage photo into rich, natural full color (Enhancement Level ${level}/3). Apply realistic warm skin tones, vibrant natural clothing/fabric colors, sharp facial clarity, scratch/noise removal, and balanced studio lighting while preserving the exact person and composition.${styleHint}`,
+    "anycraft-upscale": `Upscale and restore this photo to 4K Ultra HD clarity (Level ${level}/3): sharpen fine facial and fabric details, remove compression noise, blur, and scratches, and balance dynamic range without altering the subject.${styleHint}`,
+    "anycraft-bg-remove": `Remove the cluttered background from this photo and place the subject on a clean, modern dark-slate studio backdrop with soft rim lighting. Preserve the subject edges cleanly.${styleHint}`,
   };
 
   if (toolId === "anycraft-colorize" || toolId === "anycraft-upscale" || toolId === "anycraft-bg-remove") {

@@ -21,6 +21,8 @@ export interface AngelVoiceConfig {
     | "en-GB-SoniaNeural"; // default "Aoede"
   voiceGender: "female" | "male"; // default "female"
   volume: number; // 0 - 100, default 85
+  voiceOutputBoost?: number; // 50 - 200%, default 160
+  micInputGain?: number; // 50 - 200%, default 130
   speed: number; // 0.5 - 2.0, default 1.0
   pitch: number; // -20 - +20, default 0
   voiceCloneProvider?: "none" | "elevenlabs" | "fish_audio" | "cartesia" | "sarvam";
@@ -109,6 +111,8 @@ export const DEFAULT_VOICE_CONFIG: AngelVoiceConfig = {
   voicePersona: "Aoede",
   voiceGender: "female",
   volume: 85,
+  voiceOutputBoost: 160,
+  micInputGain: 130,
   speed: 1.0,
   pitch: 0,
   voiceCloneProvider: "none",
@@ -121,7 +125,15 @@ export const DEFAULT_VOICE_CONFIG: AngelVoiceConfig = {
 export function loadAngelVoiceConfig(): AngelVoiceConfig {
   try {
     const raw = localStorage.getItem("angel_voice_config");
-    if (raw) return { ...DEFAULT_VOICE_CONFIG, ...JSON.parse(raw) };
+    const parsed = raw ? JSON.parse(raw) : {};
+    const boostRaw = Number(localStorage.getItem("angel_voice_output_boost"));
+    const micGainRaw = Number(localStorage.getItem("angel_mic_input_gain"));
+    return {
+      ...DEFAULT_VOICE_CONFIG,
+      ...parsed,
+      ...(Number.isFinite(boostRaw) && boostRaw >= 50 ? { voiceOutputBoost: boostRaw } : {}),
+      ...(Number.isFinite(micGainRaw) && micGainRaw >= 50 ? { micInputGain: micGainRaw } : {}),
+    };
   } catch {}
   return DEFAULT_VOICE_CONFIG;
 }
@@ -131,6 +143,12 @@ export function saveAngelVoiceConfig(cfg: AngelVoiceConfig) {
     localStorage.setItem("angel_voice_config", JSON.stringify(cfg));
     localStorage.setItem("angel_vad_silence_ms", cfg.vadTimeout.toString());
     localStorage.setItem("angel_voice_engine", cfg.ttsEngine);
+    if (typeof cfg.voiceOutputBoost === "number") {
+      localStorage.setItem("angel_voice_output_boost", String(cfg.voiceOutputBoost));
+    }
+    if (typeof cfg.micInputGain === "number") {
+      localStorage.setItem("angel_mic_input_gain", String(cfg.micInputGain));
+    }
   } catch (e) {
     console.warn("Failed to save voice config:", e);
   }
@@ -722,26 +740,44 @@ export class AngelVoiceEngine {
       const blobUrl = URL.createObjectURL(blob);
       const audio = new Audio(blobUrl);
 
-      audio.volume = Math.max(0, Math.min(1, (cfg.volume ?? 85) / 100));
+      const boostPct = Math.max(50, Math.min(200, cfg.voiceOutputBoost ?? 160));
+      audio.volume = Math.max(0.1, Math.min(1, boostPct / 100));
       audio.playbackRate = Math.max(0.5, Math.min(2.0, cfg.speed ?? 1.0));
       this.currentAudio = audio;
 
+      // Amplify playback up to 2.0x via Web Audio GainNode + limiter without clipping
+      let gainCtx: AudioContext | null = null;
+      try {
+        const AudioCtx = window.AudioContext || (window as any).webkitAudioContext;
+        if (AudioCtx && boostPct > 100) {
+          gainCtx = new AudioCtx();
+          if (gainCtx.state === "suspended") void gainCtx.resume().catch(() => {});
+          const src = gainCtx.createMediaElementSource(audio);
+          const gainNode = gainCtx.createGain();
+          gainNode.gain.value = boostPct / 100;
+          const limiter = gainCtx.createDynamicsCompressor();
+          limiter.threshold.value = -3;
+          limiter.knee.value = 6;
+          limiter.ratio.value = 12;
+          src.connect(gainNode);
+          gainNode.connect(limiter);
+          limiter.connect(gainCtx.destination);
+          audio.volume = 1.0;
+        }
+      } catch {}
+
       await new Promise<void>((resolve) => {
-        audio.onended = () => {
+        const cleanup = () => {
           this.currentAudio = null;
           URL.revokeObjectURL(blobUrl);
+          if (gainCtx && gainCtx.state !== "closed") {
+            void gainCtx.close().catch(() => {});
+          }
           resolve();
         };
-        audio.onerror = () => {
-          this.currentAudio = null;
-          URL.revokeObjectURL(blobUrl);
-          resolve();
-        };
-        audio.play().catch(() => {
-          this.currentAudio = null;
-          URL.revokeObjectURL(blobUrl);
-          resolve();
-        });
+        audio.onended = cleanup;
+        audio.onerror = cleanup;
+        audio.play().catch(cleanup);
       });
     } catch (e) {
       console.warn("playAudioBase64 decoding error:", e);
@@ -757,7 +793,7 @@ export class AngelVoiceEngine {
         lang: isTamil ? "ta-IN" : persona?.language ?? "en-IN",
         rate: persona?.rate ?? voiceCfg.speed ?? 1.0,
         pitch: persona?.pitch ?? voiceCfg.pitch ?? 1.0,
-        volume: Math.max(0.1, Math.min(1, (voiceCfg.volume ?? 85) / 100)),
+        volume: Math.max(0.1, Math.min(1, (voiceCfg.voiceOutputBoost ?? 160) / 100)),
       });
       return;
     }

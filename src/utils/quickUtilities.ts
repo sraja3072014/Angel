@@ -23,36 +23,33 @@ const TA_MONTHS = [
   "டிசம்பர்",
 ];
 
-function formatNaturalTamilTime(now: Date): string {
-  const hours24 = now.getHours();
-  const mins = String(now.getMinutes()).padStart(2, "0");
-  const h12 = hours24 % 12 || 12;
-  const period =
-    hours24 >= 4 && hours24 < 12
-      ? "காலை"
-      : hours24 >= 12 && hours24 < 16
-      ? "மதியம்"
-      : hours24 >= 16 && hours24 < 19
-      ? "மாலை"
-      : "இரவு";
-  return `${period} ${h12}:${mins}`
-    .replace(/பிற்பகல்/g, "மதியம்")
-    .replace(/நள்ளிரவு/g, "இரவு")
-    .replace(/(இரவு|மாலை|மதியம்|காலை)\s+(காலை|மதியம்|மாலை|இரவு|நள்ளிரவு|அதிகாலை|பிற்பகல்)/g, "$1");
-}
+export function tryHandleLocalTimeOrDate(prompt: string, uiLang?: "ta" | "en"): { handled: boolean; reply: string } {
+  const raw = prompt.trim();
+  if (!raw) return { handled: false, reply: "" };
 
-export function tryHandleLocalTimeOrDate(prompt: string): { handled: boolean; reply: string } {
-  const trimmed = prompt.trim();
+  // Strip wake words ("hey angel", "hi angel", "angel", "ஏஞ்சல்") and trailing punctuation
+  const trimmed = raw
+    .replace(/^(?:hey|hi|ok|okay)?\s*(?:angel|ஏஞ்சல்)[\s,.:;!?-]*/i, "")
+    .replace(/[?!.,]+$/g, "")
+    .trim();
   if (!trimmed) return { handled: false, reply: "" };
 
   const lower = trimmed.toLowerCase();
-  const isTimeQuery =
-    /\b(what(?:'s| is)?(?: the)?(?: current| local)? time|current time|time now|time in (?:your|my) location|tell(?: me)?(?: the)? time|what time is it|time.*in\s+tamil)\b/i.test(
+  const isNonClockTimePhrase =
+    /\b(screen\s*time|part\s*time|full\s*time|build\s*time|first\s*time|next\s*time|last\s*time|one\s*time|any\s*time|all\s+the\s+time|long\s*time|save\s*time|waste\s*time|timer|timeline|timeout|time\s*out|time\s*table)\b/i.test(
       lower
-    ) || /இப்ப\s*டைம்|இப்போ\s*டைம்|டைம்\s*என்ன|நேரம்\s*என்ன|மணி\s*என்ன/.test(trimmed);
+    );
+
+  const hasTimeWord = /\b(time|clock|mani|neram)\b|நேரம்|மணி|டைம்/i.test(trimmed);
+  const hasTimeQueryContext =
+    /\b(what|now|current|local|tell|show|say|is|ippo|ippozhudhu|enna|ennachu|aachu|aagudhu|sollu|in\s+tamil)\b|என்ன|ஆச்சு|சொல்லு|இப்ப|இப்போ|தற்போதைய/i.test(
+      trimmed
+    ) || /^(?:time|clock|mani|neram|நேரம்|மணி|டைம்)(?:\s+please)?$/i.test(trimmed);
+
+  const isTimeQuery = !isNonClockTimePhrase && hasTimeWord && hasTimeQueryContext;
 
   const isDateQuery =
-    /\b(what(?:'s| is)?(?: today'?s| the)? date|current date|today'?s date|what day is (?:it|today))\b/i.test(
+    /\b(what(?:'s| is)?(?: today'?s| the)? date|current date|today'?s date|what day is (?:it|today)|innaiku\s+date|date\s+enna)\b/i.test(
       lower
     ) || /இன்னைக்கு\s*தேதி|இன்றைய\s*தேதி|தேதி\s*என்ன|என்ன\s*கிழமை/.test(trimmed);
 
@@ -61,30 +58,59 @@ export function tryHandleLocalTimeOrDate(prompt: string): { handled: boolean; re
   }
 
   const now = new Date();
-  const isTamil = /[\u0B80-\u0BFF]/.test(trimmed) || /\b(?:in\s+)?tamil\b|தமிழ்/i.test(trimmed);
+  const hours24 = now.getHours();
+  const mins = String(now.getMinutes()).padStart(2, "0");
+  const h12 = hours24 % 12 || 12;
+  const ampm = hours24 >= 12 ? "PM" : "AM";
+  const periodTa =
+    hours24 >= 4 && hours24 < 12
+      ? "காலை"
+      : hours24 >= 12 && hours24 < 16
+      ? "மதியம்"
+      : hours24 >= 16 && hours24 < 19
+      ? "மாலை"
+      : "இரவு";
+  const periodRoman =
+    hours24 >= 4 && hours24 < 12
+      ? "kaalai"
+      : hours24 >= 12 && hours24 < 16
+      ? "madhiyam"
+      : hours24 >= 16 && hours24 < 19
+      ? "maalai"
+      : "iravu";
 
-  if (isTamil) {
-    const taTime = formatNaturalTamilTime(now);
+  const isExplicitTamil = /[\u0B80-\u0BFF]/.test(trimmed) || /\b(?:in\s+)?tamil\b|தமிழ்/i.test(trimmed);
+  const isTanglish =
+    !isExplicitTamil && /\b(ennachu|enna|ippo|mani|neram|aachu|aagudhu|innaiku|sollu)\b/i.test(lower);
+
+  if (isExplicitTamil || (uiLang === "ta" && !isTanglish && !/\benglish\b/i.test(lower))) {
     const taDate = `${TA_DAYS[now.getDay()]}, ${now.getDate()} ${TA_MONTHS[now.getMonth()]} ${now.getFullYear()}`;
-    if (isTimeQuery && isDateQuery) {
+    if (isDateQuery && !isTimeQuery) {
       return {
         handled: true,
-        reply: `இப்போது நேரம் ${taTime}, ${taDate}.`,
+        reply: `இன்றைய தேதி ${taDate}, நேரம் ${periodTa} ${h12}:${mins} ${ampm}.`,
       };
     }
-    if (isDateQuery) {
+    if (isDateQuery && isTimeQuery) {
       return {
         handled: true,
-        reply: `இன்றைய தேதி ${taDate}, நேரம் ${taTime}.`,
+        reply: `இப்போ மணி ${periodTa} ${h12}:${mins} ${ampm}, ${taDate}. வேற ஏதாவது உதவி வேணுமா?`,
       };
     }
     return {
       handled: true,
-      reply: `இப்போது நேரம் ${taTime}, ${taDate}.`,
+      reply: `இப்போ மணி ${periodTa} ${h12}:${mins} ${ampm}. வேற ஏதாவது உதவி வேணுமா?`,
     };
   }
 
-  const timeEn = now.toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true });
+  if (isTanglish) {
+    return {
+      handled: true,
+      reply: `Ippo mani ${periodRoman} ${h12}:${mins} ${ampm}.`,
+    };
+  }
+
+  const timeEn = `${h12}:${mins} ${ampm}`;
   const dateEn = now.toLocaleDateString([], { weekday: "long", year: "numeric", month: "long", day: "numeric" });
   const tz = Intl.DateTimeFormat().resolvedOptions().timeZone || "Local Time";
 

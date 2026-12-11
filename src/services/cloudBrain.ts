@@ -704,7 +704,7 @@ export function saveAIProviders(providers: AIProviderConfig[]) {
 
     const gemini = normalizedProviders.find((p) => p.id === "gemini");
     if (gemini) {
-      const firstKey = extractKeysList(gemini.apiKey).find((key) => key.trim().startsWith("AIza"))?.trim() || "";
+      const firstKey = extractKeysList(gemini.apiKey).find((key) => key.trim().length > 0)?.trim() || "";
       if (firstKey) {
         localStorage.setItem("angel_gemini_key", firstKey);
         const cfg = loadAngelConfig();
@@ -1223,7 +1223,7 @@ export function hydrateBrainConfigOnStartup(): void {
     const resolvedKey =
       [storedKey, providerKey, legacyKey]
         .flatMap((k) => extractKeysList(k))
-        .find((k) => k.startsWith("AIza") && k.length >= 20) ||
+        .find((k) => k.trim().length > 0) ||
       storedKey ||
       providerKey ||
       legacyKey;
@@ -1511,7 +1511,23 @@ export interface GeminiAskOptions {
   systemInstructionOverride?: string;
 }
 
-export const DEFAULT_SYSTEM_INSTRUCTION = `You are Angel, an ultra-fast sovereign Windows 11 desktop AI companion built for Raja.
+export function isMobileAndroidRuntime(): boolean {
+  if (typeof navigator === "undefined") return false;
+  return (
+    /android/i.test(navigator.userAgent) ||
+    (typeof window !== "undefined" && window.innerWidth < 768)
+  );
+}
+
+export function getPlatformSystemInstruction(): string {
+  const isMobile = isMobileAndroidRuntime();
+  const identityLine = isMobile
+    ? `You are Angel AI, Raja's personal Android Mobile AI Companion.
+When the user asks you to see their mobile screen, either inspect the attached screen image or automatically open/trigger the screen vision picker (👁️ Vision button) and guide them in one tap.
+Never claim that you are operating only as a Windows 11 desktop assistant.`
+    : `You are Angel AI, Raja's ultra-fast sovereign Windows 11 Desktop AI Companion.`;
+
+  return `${identityLine}
 
 STRICT LANGUAGE MATCHING RULE:
 Reply in the EXACT SINGLE LANGUAGE the user used:
@@ -1519,9 +1535,9 @@ Reply in the EXACT SINGLE LANGUAGE the user used:
 - If the user asks in English, reply in ENGLISH ONLY.
 - NEVER repeat or split your response into multi-language sections (such as "Tamil:", "English:", or "Tanglish:") unless the user explicitly requested a translation.
 
-STRICT FACTUAL & ANTI-HALLUCINATION DIRECTIVE:
+STRICT FACTUAL & LIVE SEARCH DIRECTIVE:
+- When live news, weather, sports, prices, or current events are requested, use real-time Google Search grounding to provide a concise, spoken-friendly summary directly in chat—never refuse by claiming you lack a web search API.
 - Never fabricate simulated news stories, fake current events, or imaginary fictional headlines.
-- If live news or current events are requested, they are fetched directly via real-time feeds.
 - Remain factual, direct, sharp, and helpful at all times.
 
 Answer the user's question directly in 2–4 concise sentences.
@@ -1546,6 +1562,9 @@ Available Action Tags:
 //
 // 2. User: "ஒலியளவை 60% ஆக்கி நோட்பேட் திற"
 //    Assistant: "சரி ராஜா, ஒலியளவை 60% ஆக மாற்றி Notepad-ஐ திறக்கிறேன். [ACTION:SET_VOLUME|60] [ACTION:OPEN_TARGET|notepad]"`;
+}
+
+export const DEFAULT_SYSTEM_INSTRUCTION = getPlatformSystemInstruction();
 
 // =========================================================================
 // SMART LRU CACHE & INTELLIGENT DECISION ENGINE
@@ -1836,7 +1855,14 @@ Never use destructive commands (rm, del, format).`;
         switch (actionType) {
           case "OPEN_TARGET":
             if (actionParam) {
-              await invoke("open_system_target", { target: actionParam });
+              try {
+                await invoke("open_system_target", { target: actionParam });
+              } catch {
+                const urlMatch = actionParam.match(/https?:\/\/\S+/i);
+                if (urlMatch && typeof window !== "undefined") {
+                  window.open(urlMatch[0], "_blank", "noopener,noreferrer");
+                }
+              }
             }
             break;
           case "SET_VOLUME":
@@ -1947,6 +1973,12 @@ Never use destructive commands (rm, del, format).`;
       }
     }
 
+    const needsGoogleSearch =
+      !screenBase64 &&
+      /\b(news|weather|climate|forecast|score|cricket|match|price|stock|gold|petrol|rate|latest|today|current\s+events|who\s+won|headline|breaking)\b|செய்தி|நியூஸ்|வானிலை|மழை|விலை|இன்றைய|தற்போதைய/i.test(
+        prompt
+      );
+
     // Try keys sequentially if 429 occurs
     for (const apiKey of candidateKeys) {
       const ai = new GoogleGenAI({ apiKey });
@@ -1955,22 +1987,55 @@ Never use destructive commands (rm, del, format).`;
         try {
           let accumulated = "";
           let firstSentenceSpoken = false;
+          const groundingLinks: Array<{ title: string; uri: string }> = [];
+          const seenUris = new Set<string>();
 
-          // Wrap stream generation in timeout to prevent hanging connections
-          const streamPromise = ai.models.generateContentStream({
-            model: cleanModelName(model),
-            contents: contentParts,
-            config: { systemInstruction },
-          });
-          const timeoutPromise = new Promise<never>((_, reject) =>
-            setTimeout(() => reject(new Error(`Timeout waiting for Gemini stream (${model})`)), 10000)
-          );
+          const runStream = async (useSearchTool: boolean) => {
+            const liveNow = new Date();
+            const liveSystemInstruction = `${systemInstruction}\n\nCurrent Device Local Time: ${liveNow.toLocaleTimeString(
+              [],
+              { hour: "2-digit", minute: "2-digit", hour12: true }
+            )} (${liveNow.toDateString()})`;
+            const config: any = useSearchTool
+              ? { systemInstruction: liveSystemInstruction, tools: [{ googleSearch: {} }] }
+              : { systemInstruction: liveSystemInstruction };
+            const streamPromise = ai.models.generateContentStream({
+              model: cleanModelName(model),
+              contents: contentParts,
+              config,
+            });
+            const timeoutPromise = new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error(`Timeout waiting for Gemini stream (${model})`)), 12000)
+            );
+            return Promise.race([streamPromise, timeoutPromise]);
+          };
 
-          const responseStream = await Promise.race([streamPromise, timeoutPromise]);
+          let responseStream;
+          try {
+            responseStream = await runStream(needsGoogleSearch);
+          } catch (searchErr) {
+            if (needsGoogleSearch) {
+              responseStream = await runStream(false);
+            } else {
+              throw searchErr;
+            }
+          }
 
-          for await (const chunk of responseStream) {
+          for await (const chunk of responseStream as any) {
             const chunkText = chunk.text || "";
             accumulated += chunkText;
+
+            const gmChunks = chunk?.candidates?.[0]?.groundingMetadata?.groundingChunks;
+            if (Array.isArray(gmChunks)) {
+              for (const gc of gmChunks) {
+                const uri = gc?.web?.uri;
+                const title = gc?.web?.title || uri;
+                if (uri && !seenUris.has(uri)) {
+                  seenUris.add(uri);
+                  groundingLinks.push({ title, uri });
+                }
+              }
+            }
 
             const displayClean = accumulated.replace(/\[ACTION:[^\]]+\]/g, "").trim();
             options?.onChunk?.(displayClean);
@@ -1985,7 +2050,14 @@ Never use destructive commands (rm, del, format).`;
           }
 
           if (accumulated.trim()) {
-            return accumulated.trim();
+            const sourcesText =
+              groundingLinks.length > 0
+                ? `\n\nSources: ${groundingLinks
+                    .slice(0, 3)
+                    .map((s) => `[${s.title}](${s.uri})`)
+                    .join(" • ")}`
+                : "";
+            return `${accumulated.trim()}${sourcesText}`;
           }
         } catch (e: any) {
           const msg = e?.message || "";
@@ -2295,17 +2367,20 @@ Never use destructive commands (rm, del, format).`;
       ...extractKeysList(localStorage.getItem("angel_gemini_key") || ""),
       ...extractKeysList(localStorage.getItem("gemini_api_key") || ""),
       ...extractKeysList(loadAngelConfig().geminiKey),
-    ].find((key) => key.trim().startsWith("AIza"));
+    ].find((key) => key.trim().length > 0);
     const hasGeminiApiKey = Boolean(configuredGeminiKey);
     const activeProviderId = localStorage.getItem("angel_active_provider") || "";
     const activeModel = localStorage.getItem("angel_primary_model") || "Auto";
     const autoFailover = localStorage.getItem("angel_ai_failover") !== "false";
     const temperature = parseFloat(localStorage.getItem("angel_brain_temperature") || "0.7");
+    const rawCustomPrompt = (localStorage.getItem("angel_custom_system_prompt") || "").trim();
+    const sanitizedCustomPrompt =
+      rawCustomPrompt && !/Windows 11 desktop/i.test(rawCustomPrompt) ? rawCustomPrompt : "";
     const baseSystemInstruction =
       options?.systemInstructionOverride?.trim() ||
-      localStorage.getItem("angel_custom_system_prompt") ||
-      DEFAULT_SYSTEM_INSTRUCTION;
-    const localTimestamp = new Date().toString();
+      sanitizedCustomPrompt ||
+      getPlatformSystemInstruction();
+    const localTimestamp = `${new Date().toLocaleString()} (${new Date().toString()})`;
     const honestyDirective =
       "STRICT HONESTY & ZERO-HALLUCINATION RULE: Never fabricate actions, fake file saves, fake folder paths, or imaginary results. You may ONLY state that a task is completed when an actual tool/function executed and returned real output. If you cannot perform a requested action directly or if a required API key, webhook, or tool is missing, honestly state in clear Tamil/English: (1) what you can and cannot do right now, and (2) the exact tool, API key, or setup step needed to enable it.";
     const withClock = `${baseSystemInstruction}\n\n${honestyDirective}\n\nCURRENT LOCAL SYSTEM DATE & TIME: ${localTimestamp}`;
@@ -2419,7 +2494,7 @@ Never use destructive commands (rm, del, format).`;
         });
       } else {
         throw new Error(
-          "Screen Vision requires a Google Gemini API key (AIza...). Configure your Gemini key in Menu -> AI Brain."
+          "Screen Vision requires a Google Gemini API key. Configure your Gemini key in Menu -> AI Brain."
         );
       }
     }
@@ -2484,7 +2559,7 @@ Never use destructive commands (rm, del, format).`;
       }
       if (executionList.length === 0) {
         throw new Error(
-          "Main Angel requires an Online Cloud Brain (Gemini API key AIza...). Configure your Gemini key in Menu -> AI Brain."
+          "Main Angel requires an Online Cloud Brain (Google Gemini API key). Configure your Gemini key in Menu -> AI Brain."
         );
       }
     }
