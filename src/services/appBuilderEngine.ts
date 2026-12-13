@@ -1,3 +1,4 @@
+import { GoogleGenAI } from "@google/genai";
 import { invoke } from "@tauri-apps/api/core";
 import { extractKeysList, loadAIProviders, loadAngelConfig, loadCloudStorageConfig } from "./cloudBrain";
 
@@ -26,24 +27,90 @@ export interface GitHubBuildStatus {
   message: string;
 }
 
-export function resolveBuilderGeminiKey(): string {
-  try {
-    const direct = (localStorage.getItem("angel_gemini_key") || "").trim();
-    if (direct) return direct;
-    const gemProv = loadAIProviders().find((p) => p.id === "gemini");
-    if (gemProv?.apiKey) {
-      const k = extractKeysList(gemProv.apiKey).find((x) => x.trim().length > 0);
-      if (k) return k.trim();
+export function resolveBuilderGeminiKeys(): string[] {
+  const keys: string[] = [];
+  const pushKeys = (raw: string | null | undefined) => {
+    if (!raw) return;
+    for (const k of extractKeysList(raw)) {
+      const clean = k.trim();
+      if (clean && !keys.includes(clean)) keys.push(clean);
     }
-    const cfgKey = (loadAngelConfig().geminiKey || "").trim();
-    if (cfgKey) return cfgKey;
+  };
+  try {
+    pushKeys(localStorage.getItem("angel_gemini_key"));
+    pushKeys(localStorage.getItem("angel_gemini_api_key"));
+    pushKeys(localStorage.getItem("gemini_api_key"));
+
+    const providers = loadAIProviders();
+    const gemProv = providers.find((p) => p.id === "gemini");
+    if (gemProv?.apiKey) pushKeys(gemProv.apiKey);
+
+    const rawBrainCfg = localStorage.getItem("angel_ai_brain_config");
+    if (rawBrainCfg) {
+      const parsed = JSON.parse(rawBrainCfg);
+      const brainProvs = Array.isArray(parsed?.providers) ? parsed.providers : [];
+      const brainGem = brainProvs.find((p: any) => p?.id === "gemini");
+      if (brainGem?.apiKey) pushKeys(brainGem.apiKey);
+    }
+
+    pushKeys(loadAngelConfig().geminiKey);
+
     const envKey =
       typeof import.meta !== "undefined"
         ? String((import.meta as any).env?.VITE_GEMINI_API_KEY || "").trim()
         : "";
-    if (envKey) return envKey;
+    pushKeys(envKey);
   } catch {}
-  return "";
+  return keys;
+}
+
+export function resolveBuilderGeminiKey(): string {
+  return resolveBuilderGeminiKeys()[0] || "";
+}
+
+export async function generateGeminiJsonWithMainClient(
+  promptText: string,
+  systemInstruction?: string
+): Promise<any> {
+  const candidateKeys = resolveBuilderGeminiKeys();
+  if (candidateKeys.length === 0) {
+    throw new Error("Gemini API Key not found. Please add your key in Settings -> AI Brain.");
+  }
+
+  const configuredModel = (localStorage.getItem("angel_primary_model") || "")
+    .replace(/^models\//i, "")
+    .trim();
+  const models = Array.from(
+    new Set([
+      ...(configuredModel && /gemini/i.test(configuredModel) ? [configuredModel] : []),
+      "gemini-3-flash-preview",
+      "gemini-3.1-pro-preview",
+      "gemini-2.5-flash",
+    ])
+  );
+
+  let lastErr = "Gemini request failed.";
+  for (const apiKey of candidateKeys) {
+    const ai = new GoogleGenAI({ apiKey });
+    for (const model of models) {
+      try {
+        const res = await ai.models.generateContent({
+          model,
+          contents: promptText,
+          config: {
+            ...(systemInstruction ? { systemInstruction } : {}),
+            responseMimeType: "application/json",
+          },
+        });
+        const rawText = (res.text || "").trim();
+        const clean = rawText.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
+        if (clean) return JSON.parse(clean);
+      } catch (err: any) {
+        lastErr = `${model}: ${err?.message || err}`;
+      }
+    }
+  }
+  throw new Error(lastErr);
 }
 
 export function resolveGithubCredentials(): { token: string; repoSlug: string } {
@@ -114,12 +181,6 @@ jobs:
 }
 
 export async function generateAppProjectWithGemini(userPrompt: string): Promise<GeneratedProjectSpec> {
-  const apiKey = resolveBuilderGeminiKey();
-  if (!apiKey) {
-    throw new Error("Google Gemini API Key is required in Menu -> AI Brain.");
-  }
-
-  const models = ["gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-2.5-flash"];
   const systemPrompt = `You are a Principal Full-Stack Mobile Architect.
 Design and generate a complete, self-contained, production-ready React + TypeScript + Tailwind + Capacitor Android app for the user's request.
 Return STRICTLY valid JSON (no markdown fences) with this exact schema:
@@ -133,79 +194,56 @@ Return STRICTLY valid JSON (no markdown fences) with this exact schema:
   "previewHtml": "complete standalone <!DOCTYPE html> interactive preview page using Tailwind CDN (<script src='https://cdn.tailwindcss.com'></script>) and vanilla JS so the user can test every button, form, and calculation live inside an iframe"
 }`;
 
-  let lastErr = "App generation failed.";
-  for (const model of models) {
-    try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-          model
-        )}:generateContent?key=${encodeURIComponent(apiKey)}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            systemInstruction: { parts: [{ text: systemPrompt }] },
-            contents: [{ parts: [{ text: `Build this complete app: ${userPrompt}` }] }],
-            generationConfig: { responseMimeType: "application/json" },
-          }),
-          signal: AbortSignal.timeout(45_000),
-        }
-      );
+  try {
+    const parsed = await generateGeminiJsonWithMainClient(
+      `Build this complete app: ${userPrompt}`,
+      systemPrompt
+    );
 
-      if (!res.ok) {
-        lastErr = `HTTP ${res.status}`;
-        continue;
-      }
+    const appName = String(parsed.appName || "Angel Generated App").trim();
+    const slug =
+      String(parsed.slug || appName)
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, "-")
+        .replace(/^-|-$/g, "") || "angel-app";
+    const appId = `com.kingofking.${slug.replace(/-/g, "")}`;
+    const appTsx = String(parsed.appTsx || "").trim();
+    const previewHtml =
+      String(parsed.previewHtml || "").trim() ||
+      `<!DOCTYPE html><html><body style="background:#04070d;color:#fff;font-family:sans-serif;padding:24px;"><h2>${appName}</h2><p>${parsed.summary || ""}</p></body></html>`;
 
-      const data = await res.json();
-      const rawText = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-      const clean = rawText.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
-      const parsed = JSON.parse(clean);
-
-      const appName = String(parsed.appName || "Angel Generated App").trim();
-      const slug =
-        String(parsed.slug || appName)
-          .toLowerCase()
-          .replace(/[^a-z0-9]+/g, "-")
-          .replace(/^-|-$/g, "") || "angel-app";
-      const appId = `com.kingofking.${slug.replace(/-/g, "")}`;
-      const appTsx = String(parsed.appTsx || "").trim();
-      const previewHtml =
-        String(parsed.previewHtml || "").trim() ||
-        `<!DOCTYPE html><html><body style="background:#04070d;color:#fff;font-family:sans-serif;padding:24px;"><h2>${appName}</h2><p>${parsed.summary || ""}</p></body></html>`;
-
-      const packageJson = JSON.stringify(
-        {
-          name: slug,
-          version: "1.0.0",
-          private: true,
-          type: "module",
-          scripts: {
-            dev: "vite",
-            build: "tsc && vite build",
-          },
-          dependencies: {
-            "@capacitor/core": "^7.0.0",
-            react: "^19.0.0",
-            "react-dom": "^19.0.0",
-            "lucide-react": "^0.469.0",
-          },
-          devDependencies: {
-            "@capacitor/android": "^7.0.0",
-            "@capacitor/cli": "^7.0.0",
-            "@types/react": "^19.0.0",
-            "@types/react-dom": "^19.0.0",
-            "@vitejs/plugin-react": "^4.3.4",
-            tailwindcss: "^3.4.15",
-            typescript: "^5.6.3",
-            vite: "^6.0.0",
-          },
+    const packageJson = JSON.stringify(
+      {
+        name: slug,
+        version: "1.0.0",
+        private: true,
+        type: "module",
+        scripts: {
+          dev: "vite",
+          build: "tsc && vite build",
         },
-        null,
-        2
-      );
+        dependencies: {
+          "@capacitor/core": "^7.0.0",
+          react: "^19.0.0",
+          "react-dom": "^19.0.0",
+          "lucide-react": "^0.469.0",
+        },
+        devDependencies: {
+          "@capacitor/android": "^7.0.0",
+          "@capacitor/cli": "^7.0.0",
+          "@types/react": "^19.0.0",
+          "@types/react-dom": "^19.0.0",
+          "@vitejs/plugin-react": "^4.3.4",
+          tailwindcss: "^3.4.15",
+          typescript: "^5.6.3",
+          vite: "^6.0.0",
+        },
+      },
+      null,
+      2
+    );
 
-      const indexHtml = `<!doctype html>
+    const indexHtml = `<!doctype html>
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
@@ -219,7 +257,7 @@ Return STRICTLY valid JSON (no markdown fences) with this exact schema:
 </html>
 `;
 
-      const mainTsx = `import { StrictMode } from "react";
+    const mainTsx = `import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import "./index.css";
 import App from "./App";
@@ -231,9 +269,9 @@ createRoot(document.getElementById("root")!).render(
 );
 `;
 
-      const indexCss = `@tailwind base;\n@tailwind components;\n@tailwind utilities;\n`;
+    const indexCss = `@tailwind base;\n@tailwind components;\n@tailwind utilities;\n`;
 
-      const capacitorConfigTs = `import type { CapacitorConfig } from "@capacitor/cli";
+    const capacitorConfigTs = `import type { CapacitorConfig } from "@capacitor/cli";
 
 const config: CapacitorConfig = {
   appId: "${appId}",
@@ -244,35 +282,32 @@ const config: CapacitorConfig = {
 export default config;
 `;
 
-      const files: GeneratedProjectFile[] = [
-        { path: "package.json", content: packageJson, language: "json" },
-        { path: "index.html", content: indexHtml, language: "html" },
-        { path: "capacitor.config.ts", content: capacitorConfigTs, language: "typescript" },
-        { path: "src/main.tsx", content: mainTsx, language: "tsx" },
-        { path: "src/index.css", content: indexCss, language: "css" },
-        { path: "src/App.tsx", content: appTsx, language: "tsx" },
-        {
-          path: ".github/workflows/build-android-apk.yml",
-          content: buildApkWorkflowYaml(appName),
-          language: "yaml",
-        },
-      ];
+    const files: GeneratedProjectFile[] = [
+      { path: "package.json", content: packageJson, language: "json" },
+      { path: "index.html", content: indexHtml, language: "html" },
+      { path: "capacitor.config.ts", content: capacitorConfigTs, language: "typescript" },
+      { path: "src/main.tsx", content: mainTsx, language: "tsx" },
+      { path: "src/index.css", content: indexCss, language: "css" },
+      { path: "src/App.tsx", content: appTsx, language: "tsx" },
+      {
+        path: ".github/workflows/build-android-apk.yml",
+        content: buildApkWorkflowYaml(appName),
+        language: "yaml",
+      },
+    ];
 
-      return {
-        appName,
-        slug,
-        appId,
-        summary: String(parsed.summary || "Generated mobile & web application."),
-        features: Array.isArray(parsed.features) ? parsed.features.map(String) : [],
-        previewHtml,
-        files,
-      };
-    } catch (err: any) {
-      lastErr = `${model}: ${err?.message || err}`;
-    }
+    return {
+      appName,
+      slug,
+      appId,
+      summary: String(parsed.summary || "Generated mobile & web application."),
+      features: Array.isArray(parsed.features) ? parsed.features.map(String) : [],
+      previewHtml,
+      files,
+    };
+  } catch (err: any) {
+    throw new Error(`App Builder generation failed: ${err?.message || err}`);
   }
-
-  throw new Error(`App Builder generation failed: ${lastErr}`);
 }
 
 function toBase64Utf8(str: string): string {

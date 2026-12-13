@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import { resolveBuilderGeminiKey, resolveGithubCredentials, upsertGithubFile } from "./appBuilderEngine";
+import { generateGeminiJsonWithMainClient, resolveGithubCredentials, upsertGithubFile } from "./appBuilderEngine";
 
 export interface SelfUpgradeProposal {
   id: string;
@@ -20,42 +20,7 @@ export interface SelfUpgradeApplyResult {
 }
 
 async function askGeminiForUpgradeJson(promptText: string): Promise<any> {
-  const apiKey = resolveBuilderGeminiKey();
-  if (!apiKey) {
-    throw new Error("Google Gemini API Key is required in Menu -> AI Brain.");
-  }
-
-  const models = ["gemini-3.1-pro-preview", "gemini-3-flash-preview", "gemini-2.5-flash"];
-  let lastErr = "Self-upgrade generation failed.";
-  for (const model of models) {
-    try {
-      const res = await fetch(
-        `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
-          model
-        )}:generateContent?key=${encodeURIComponent(apiKey)}`,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            contents: [{ parts: [{ text: promptText }] }],
-            generationConfig: { responseMimeType: "application/json" },
-          }),
-          signal: AbortSignal.timeout(45_000),
-        }
-      );
-      if (!res.ok) {
-        lastErr = `HTTP ${res.status}`;
-        continue;
-      }
-      const data = await res.json();
-      const raw = data?.candidates?.[0]?.content?.parts?.[0]?.text || "";
-      const clean = raw.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
-      return JSON.parse(clean);
-    } catch (err: any) {
-      lastErr = `${model}: ${err?.message || err}`;
-    }
-  }
-  throw new Error(lastErr);
+  return generateGeminiJsonWithMainClient(promptText);
 }
 
 export async function generateSelfUpgradeProposal(userRequest: string): Promise<SelfUpgradeProposal> {
