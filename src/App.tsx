@@ -41,6 +41,9 @@ import {
   Settings,
   Download,
   Loader2,
+  ArrowLeft,
+  Pencil,
+  Rocket,
 } from "lucide-react";
 import "./App.css";
 import {
@@ -72,6 +75,15 @@ import {
 } from "./services/superAdminLicense";
 import { HoloEarthStage } from "./components/HoloEarthStage";
 import { GeminiSidebar, ChatSession } from "./components/GeminiSidebar";
+import { ChatHistoryDrawer } from "./components/ChatHistoryDrawer";
+import { AppBuilderStudio } from "./components/AppBuilderStudio";
+import {
+  SelfUpgradeProposal,
+  applySelfUpgradeDesktop,
+  applySelfUpgradeMobileGithub,
+  generateSelfUpgradeProposal,
+  rollbackSelfUpgradeDesktop,
+} from "./services/selfUpgradeEngine";
 import { WorkshopStagePanel } from "./components/WorkshopStagePanel";
 import { PermissionGateModal, PermissionRequest } from "./components/PermissionGateModal";
 import { ToolStoreModal } from "./components/ToolStoreModal";
@@ -167,6 +179,7 @@ const MemoizedChatMessage = memo(function MemoizedChatMessage({
   copied,
   onSpeak,
   onCopy,
+  onEdit,
   onSelectTool,
 }: {
   msg: ChatMessage;
@@ -174,6 +187,7 @@ const MemoizedChatMessage = memo(function MemoizedChatMessage({
   copied: boolean;
   onSpeak: (text: string) => void;
   onCopy: (id: string, text: string) => void;
+  onEdit?: (id: string, text: string) => void;
   onSelectTool?: (toolId: AnyCraftToolId) => void;
 }) {
   return (
@@ -310,6 +324,30 @@ const MemoizedChatMessage = memo(function MemoizedChatMessage({
             )}
           </div>
         )}
+        {msg.role === "user" && msg.text && (
+          <div className="flex items-center justify-end gap-2 mt-2 pt-1 border-t border-cyan-300/15 text-cyan-200/75 text-xs">
+            <button
+              type="button"
+              onClick={() => onCopy(msg.id, msg.text)}
+              title="Copy prompt"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-white/10 hover:text-white transition"
+            >
+              {copied ? <Check size={12} className="text-emerald-400" /> : <Copy size={12} />}
+              <span className="text-[10px]">Copy</span>
+            </button>
+            {onEdit && (
+              <button
+                type="button"
+                onClick={() => onEdit(msg.id, msg.text)}
+                title="Edit prompt"
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded hover:bg-white/10 hover:text-white transition"
+              >
+                <Pencil size={12} />
+                <span className="text-[10px]">Edit</span>
+              </button>
+            )}
+          </div>
+        )}
       </div>
       <span className="text-[10px] text-slate-500 font-mono px-2">{msg.timestamp}</span>
     </div>
@@ -342,6 +380,17 @@ export default function App() {
   const [showArcadeTab, setShowArcadeTab] = useState(false);
   const [showLibraryModal, setShowLibraryModal] = useState(false);
   const [showSearchModal, setShowSearchModal] = useState(false);
+  const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
+  const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
+  const [showAppBuilder, setShowAppBuilder] = useState<{ open: boolean; initialPrompt: string }>({
+    open: false,
+    initialPrompt: "",
+  });
+  const [selfUpgradeProposal, setSelfUpgradeProposal] = useState<SelfUpgradeProposal | null>(null);
+  const [selfUpgradeBusy, setSelfUpgradeBusy] = useState(false);
+  const [selfUpgradeToken, setSelfUpgradeToken] = useState(
+    () => localStorage.getItem("angel_github_token") || ""
+  );
   const [showAccountModal, setShowAccountModal] = useState(false);
   const [showAtlasModule, setShowAtlasModule] = useState(false);
   const [showTeamBoard, setShowTeamBoard] = useState(false);
@@ -1126,6 +1175,18 @@ export default function App() {
     } catch {}
   };
 
+  const handleRenameSession = (id: string, newTitle: string) => {
+    saveSessions(sessions.map((s) => (s.id === id ? { ...s, title: newTitle } : s)));
+  };
+
+  const handleDeleteSession = (id: string) => {
+    saveSessions(sessions.filter((s) => s.id !== id));
+    if (currentSessionId === id) {
+      setCurrentSessionId(null);
+      setMessages([]);
+    }
+  };
+
   const [messages, setMessages] = useState<ChatMessage[]>([]);
   const [input, setInput] = useState("");
   const [isProcessing, setIsProcessing] = useState(false);
@@ -1286,7 +1347,7 @@ export default function App() {
       }
       // Route action/studio/vision/live-search voice commands through handleSendMessage so tools & Google Search execute
       const looksLikeActionCmd =
-        /ஸ்கிரீன்|திரையை|பிளக்ஸ்|போஸ்டர்|கலர்\s*போட்டோ|4k|whatsapp|வால்யூம்|பிரைட்னஸ்|சினிமா|செய்தி|நியூஸ்|வானிலை|இன்றைய|\b(screen|screen\s*paaru|colorize|color\s*photo|restore|enhance|poster|whatsapp|volume|brightness|youtube|open|news|weather|climate|forecast|score|price|latest|today|headline|ok\s*do\s*it|do\s*it)\b/i.test(
+        /ஸ்கிரீன்|திரையை|பிளக்ஸ்|போஸ்டர்|கலர்\s*போட்டோ|4k|whatsapp|வால்யூம்|பிரைட்னஸ்|சினிமா|செய்தி|நியூஸ்|வானிலை|இன்றைய|ஆப்|ஏபிகே|\b(screen|screen\s*paaru|colorize|color\s*photo|restore|enhance|poster|whatsapp|volume|brightness|youtube|open|news|weather|climate|forecast|score|price|latest|today|headline|ok\s*do\s*it|do\s*it|android\s*app|apk|build\s*app|create.*app|angel.*itself|self[- ]?upgrade)\b/i.test(
           cleanUser
         );
       if (looksLikeActionCmd || !cleanReply) {
@@ -1406,6 +1467,7 @@ export default function App() {
     if (!prompt || isProcessing) return;
 
     setInput("");
+    setEditingMessageId(null);
     if (pendingAttachment) {
       setLastUploadedImageDataUrl(pendingAttachment.dataUrl);
       setAttachedFile(null);
@@ -1624,6 +1686,75 @@ export default function App() {
           timestamp: formattedTime,
         },
       ]);
+      return;
+    }
+
+    // Self-Upgrading Angel Engine ("Add [feature] to Angel AI itself")
+    if (
+      /\b(add|upgrade|modify|update)\b.*\b(to\s+angel(?:\s+ai)?\s+itself|angel\s+ai\s+itself|self[- ]?upgrade)\b|ஏஞ்சல்\s*ஏஐ.*சேர்/i.test(
+        prompt
+      )
+    ) {
+      setMessages((prev) => [
+        ...prev,
+        { id: `user_${Date.now()}`, role: "user", text: prompt, timestamp: formattedTime },
+      ]);
+      setIsProcessing(true);
+      try {
+        const proposal = await generateSelfUpgradeProposal(prompt);
+        setSelfUpgradeProposal(proposal);
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `assistant_upgrade_${Date.now()}`,
+            role: "assistant",
+            text: `Self-Upgrade Draft Ready: **${proposal.title}** → \`${proposal.targetPath}\`. Review the Code Diff & Safety Preview card and click **APPROVE & APPLY UPDATE** to apply.`,
+            actionExecuted: "Self-Upgrade Proposal Ready",
+            timestamp: formattedTime,
+          },
+        ]);
+      } catch (err: any) {
+        setMessages((prev) => [
+          ...prev,
+          {
+            id: `assistant_upgrade_err_${Date.now()}`,
+            role: "assistant",
+            text: `Self-Upgrade planning failed: ${err?.message || err}`,
+            timestamp: formattedTime,
+          },
+        ]);
+      } finally {
+        setIsProcessing(false);
+      }
+      return;
+    }
+
+    // Autonomous App & APK Builder Intent ("Create a supermarket billing Android app and give me the APK")
+    if (
+      /\b(create|build|make|generate)\b.*\b(android\s*app|mobile\s*app|apk|billing\s*app|web\s*app|app)\b|ஆப்\s*(உருவாக்கு|செய்து\s*கொடு)|ஏபிகே/i.test(
+        prompt
+      )
+    ) {
+      const launchReply =
+        "Autonomous App & APK Builder Studio திறக்கப்படுகிறது! உங்கள் ஆப் specs, Live Preview மற்றும் Android APK build-ஐ இங்கே உடனே உருவாக்கலாம்.";
+      setMessages((prev) => [
+        ...prev,
+        { id: `user_${Date.now()}`, role: "user", text: prompt, timestamp: formattedTime },
+        {
+          id: `assistant_builder_${Date.now() + 1}`,
+          role: "assistant",
+          text: launchReply,
+          actionExecuted: "Autonomous App Builder",
+          timestamp: formattedTime,
+        },
+      ]);
+      setShowAppBuilder({ open: true, initialPrompt: prompt });
+      if (!voiceMuted) {
+        voiceRef.current?.speak(launchReply, () => setSpeaking(true), () => {
+          setSpeaking(false);
+          rearmAfterTts();
+        });
+      }
       return;
     }
 
@@ -2746,6 +2877,7 @@ NEVER produce any Python (.py) code or dependencies.`;
     setMessages([]);
     setCurrentSessionId(null);
     setInput("");
+    setEditingMessageId(null);
     setIsProcessing(false);
     setMicErrorMessage(null);
     setActiveModal(null);
@@ -2767,6 +2899,7 @@ NEVER produce any Python (.py) code or dependencies.`;
     setCurrentSessionId(session.id);
     setMessages(session.messages || []);
     setInput("");
+    setEditingMessageId(null);
     setIsProcessing(false);
     setMicErrorMessage(null);
   };
@@ -2908,23 +3041,32 @@ NEVER produce any Python (.py) code or dependencies.`;
           }}
           className="min-h-14 pt-[max(env(safe-area-inset-top),32px)] md:pt-0 md:h-14 pb-2 md:pb-0 px-4 bg-slate-950/40 border-b border-white/10 backdrop-blur-xl flex items-center justify-between shrink-0 select-none cursor-default"
         >
-          {/* Top-Left Menu Drawer (Mobile) + Transparent Clock & Weather Widget (Koduvai, IST) */}
+          {/* Top-Left History Drawer Toggle (☰) + Transparent Clock & Weather Widget */}
           <div className="flex items-center gap-2">
-            {isMobileViewport && (
-              <button
-                type="button"
-                onClick={() => setActiveModal({ type: "menu", tab: "general" })}
-                title="Open Menu"
-                className="p-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 transition"
-              >
-                <Menu size={18} />
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setShowHistoryDrawer(true)}
+              title="Open Chat History"
+              className="p-2 rounded-xl bg-white/5 hover:bg-white/10 border border-white/10 text-slate-200 transition cursor-pointer"
+            >
+              <Menu size={18} />
+            </button>
             <AngelTopLeftWeatherClock location="Koduvai, Tamil Nadu" />
           </div>
 
           {/* Right actions (Clean & Uncluttered Core Session/Window Controls) */}
           <div className="flex items-center gap-2">
+            {/* Autonomous App & APK Builder Quick Launch */}
+            <button
+              type="button"
+              onClick={() => setShowAppBuilder({ open: true, initialPrompt: "" })}
+              title="Autonomous App & APK Builder"
+              className="px-2.5 py-1.5 rounded-full bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-xs font-bold text-emerald-200 flex items-center gap-1.5 transition cursor-pointer"
+            >
+              <Rocket size={13} className="text-emerald-400" />
+              <span className="hidden sm:inline">App Builder</span>
+            </button>
+
             {/* One-Click Full Tamil / English UI Language Toggle */}
             <button
               type="button"
@@ -3352,6 +3494,10 @@ NEVER produce any Python (.py) code or dependencies.`;
                         copied={copiedId === msg.id}
                         onSpeak={handleSpeakMessage}
                         onCopy={handleCopyText}
+                        onEdit={(id, text) => {
+                          setEditingMessageId(id);
+                          setInput(text);
+                        }}
                         onSelectTool={(toolId) => executeAnyCraftInStudio(toolId)}
                       />
                     ))}
@@ -3394,6 +3540,22 @@ NEVER produce any Python (.py) code or dependencies.`;
                     </button>
                   </div>
                 )}
+              </div>
+            )}
+            {editingMessageId && (
+              <div className="flex items-center justify-between px-3 py-1.5 rounded-xl bg-cyan-500/15 border border-cyan-400/35 text-xs text-cyan-200">
+                <span className="font-semibold">Editing message...</span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setEditingMessageId(null);
+                    setInput("");
+                  }}
+                  className="p-0.5 rounded hover:bg-white/10 text-cyan-100"
+                  title="Cancel edit"
+                >
+                  <X size={13} />
+                </button>
               </div>
             )}
             {/* CLEAN MINIMAL PROMPT BOX (Compact when docked) */}
@@ -4233,6 +4395,148 @@ NEVER produce any Python (.py) code or dependencies.`;
             >
               Close
             </button>
+          </div>
+        </div>
+      )}
+
+      <ChatHistoryDrawer
+        open={showHistoryDrawer}
+        onClose={() => setShowHistoryDrawer(false)}
+        sessions={sessions}
+        currentChatId={currentSessionId}
+        onNewChat={handleNewChat}
+        onSelectSession={(id: string) => {
+          const found = sessions.find((s) => s.id === id);
+          if (found) handleSelectSession(found);
+        }}
+        onRenameSession={handleRenameSession}
+        onDeleteSession={handleDeleteSession}
+        onOpenLibrary={() => setShowLibraryModal(true)}
+      />
+
+      <AppBuilderStudio
+        open={showAppBuilder.open}
+        onClose={() => setShowAppBuilder({ open: false, initialPrompt: "" })}
+        initialPrompt={showAppBuilder.initialPrompt}
+        isMobileViewport={isMobileViewport}
+      />
+
+      {selfUpgradeProposal && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/75 backdrop-blur-xl p-4">
+          <div className="w-full max-w-2xl rounded-2xl bg-slate-950/95 border border-cyan-400/40 p-5 space-y-3.5 text-white shadow-2xl max-h-[88vh] flex flex-col">
+            <div className="flex items-center justify-between gap-2 border-b border-white/10 pb-2.5">
+              <button
+                type="button"
+                onClick={() => setSelfUpgradeProposal(null)}
+                className="inline-flex items-center gap-1 px-2.5 py-1 rounded-xl bg-white/10 hover:bg-white/20 text-xs font-bold text-cyan-200 cursor-pointer"
+              >
+                <ArrowLeft size={13} />
+                <span>Back</span>
+              </button>
+              <span className="text-xs font-extrabold text-cyan-300 uppercase tracking-wider">
+                Self-Upgrade Code Diff &amp; Safety Preview
+              </span>
+            </div>
+
+            <div className="space-y-1">
+              <div className="text-sm font-extrabold">{selfUpgradeProposal.title}</div>
+              <div className="text-xs text-slate-300">{selfUpgradeProposal.summary}</div>
+              <div className="text-[11px] font-mono text-emerald-300">
+                Target: {selfUpgradeProposal.targetPath}
+              </div>
+            </div>
+
+            <div className="flex flex-wrap gap-1.5">
+              {selfUpgradeProposal.safetyNotes.map((note) => (
+                <span
+                  key={note}
+                  className="px-2 py-0.5 rounded-full bg-emerald-500/15 border border-emerald-400/35 text-[10px] text-emerald-200"
+                >
+                  ✓ {note}
+                </span>
+              ))}
+            </div>
+
+            <pre className="flex-1 min-h-0 overflow-auto rounded-xl bg-black/70 border border-white/10 p-3 text-[11px] font-mono text-cyan-100 whitespace-pre-wrap">
+              {selfUpgradeProposal.newContent || selfUpgradeProposal.diffPreview}
+            </pre>
+
+            {isMobileViewport && (
+              <input
+                type="password"
+                value={selfUpgradeToken}
+                onChange={(e) => {
+                  setSelfUpgradeToken(e.target.value);
+                  localStorage.setItem("angel_github_token", e.target.value);
+                }}
+                placeholder="GitHub Token (to commit self-upgrade to Project_Angel_Tauri repo)"
+                className="w-full px-3 py-2 rounded-xl bg-black/50 border border-white/15 text-xs text-white"
+              />
+            )}
+
+            <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              {!isMobileViewport && (
+                <button
+                  type="button"
+                  disabled={selfUpgradeBusy}
+                  onClick={async () => {
+                    if (!selfUpgradeProposal) return;
+                    setSelfUpgradeBusy(true);
+                    try {
+                      await rollbackSelfUpgradeDesktop(selfUpgradeProposal);
+                      setMessages((prev) => [
+                        ...prev,
+                        {
+                          id: `assistant_rb_${Date.now()}`,
+                          role: "assistant",
+                          text: `Rolled back ${selfUpgradeProposal.targetPath} cleanly.`,
+                          timestamp: formattedTime,
+                        },
+                      ]);
+                      setSelfUpgradeProposal(null);
+                    } catch (err: any) {
+                      setMicErrorMessage(`Rollback error: ${err?.message || err}`);
+                    } finally {
+                      setSelfUpgradeBusy(false);
+                    }
+                  }}
+                  className="px-3.5 py-2 rounded-xl bg-rose-500/20 hover:bg-rose-500/30 border border-rose-400/45 text-rose-200 text-xs font-bold cursor-pointer"
+                >
+                  [ ROLLBACK ]
+                </button>
+              )}
+              <button
+                type="button"
+                disabled={selfUpgradeBusy}
+                onClick={async () => {
+                  if (!selfUpgradeProposal) return;
+                  setSelfUpgradeBusy(true);
+                  try {
+                    const res = isMobileViewport
+                      ? await applySelfUpgradeMobileGithub(selfUpgradeProposal, selfUpgradeToken)
+                      : await applySelfUpgradeDesktop(selfUpgradeProposal);
+                    setMessages((prev) => [
+                      ...prev,
+                      {
+                        id: `assistant_su_res_${Date.now()}`,
+                        role: "assistant",
+                        text: res.message,
+                        actionExecuted: res.ok ? "Self-Upgrade Applied" : "Self-Upgrade Notice",
+                        timestamp: formattedTime,
+                      },
+                    ]);
+                    if (res.ok) setSelfUpgradeProposal(null);
+                  } catch (err: any) {
+                    setMicErrorMessage(`Self-Upgrade error: ${err?.message || err}`);
+                  } finally {
+                    setSelfUpgradeBusy(false);
+                  }
+                }}
+                className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 text-xs font-black cursor-pointer"
+              >
+                {selfUpgradeBusy ? "Applying & Verifying..." : "[ APPROVE & APPLY UPDATE ]"}
+              </button>
+            </div>
           </div>
         </div>
       )}
