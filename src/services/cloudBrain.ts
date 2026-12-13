@@ -1370,47 +1370,80 @@ export async function backupToGitHubGist(
   };
 
   const files = {
-    "angel_ai_full_backup.json": {
+    "angel_cloud_backup.json": {
       content: JSON.stringify(payload, null, 2),
     },
   };
 
-  const trimmedGistId = existingGistId?.trim();
-  const url = trimmedGistId
-    ? `https://api.github.com/gists/${trimmedGistId}`
-    : "https://api.github.com/gists";
-  const method = trimmedGistId ? "PATCH" : "POST";
-
-  const bodyData: any = {
-    description: "Angel AI Sovereign Multi-Cloud Storage Backup",
-    files,
+  const headers: Record<string, string> = {
+    Authorization: `Bearer ${pat.trim()}`,
+    Accept: "application/vnd.github+json",
+    "Content-Type": "application/json",
+    "User-Agent": "Angel-AI-Assistant",
   };
-  if (!trimmedGistId) {
-    bodyData.public = false;
+
+  const formatGistError = (status: number, errText: string, oauthScopes: string | null) => {
+    const scopesLower = (oauthScopes || "").toLowerCase();
+    if (
+      status === 401 ||
+      status === 403 ||
+      (oauthScopes !== null && !scopesLower.includes("gist")) ||
+      /gist|scope|resource not accessible/i.test(errText)
+    ) {
+      return "GitHub token lacks the 'gist' scope (or permission). Generate a Personal Access Token with the 'gist' scope enabled and try again.";
+    }
+    return `GitHub API Error (${status}): ${errText}`;
+  };
+
+  const trimmedGistId = (existingGistId || localStorage.getItem("angel_github_secret_gist_id") || "").trim();
+  let createdNew = false;
+  let res: Response | null = null;
+
+  if (trimmedGistId) {
+    res = await fetch(`https://api.github.com/gists/${encodeURIComponent(trimmedGistId)}`, {
+      method: "PATCH",
+      headers,
+      body: JSON.stringify({
+        description: "Angel AI Sovereign Multi-Cloud Storage Backup",
+        files,
+      }),
+    });
   }
 
-  const res = await fetch(url, {
-    method,
-    headers: {
-      Authorization: `Bearer ${pat.trim()}`,
-      Accept: "application/vnd.github+json",
-      "Content-Type": "application/json",
-      "User-Agent": "Angel-AI-Assistant",
-    },
-    body: JSON.stringify(bodyData),
-  });
+  // Auto-create Secret Gist if Gist ID was empty or PATCH returned 404 Not Found
+  if (!res || res.status === 404) {
+    createdNew = true;
+    res = await fetch("https://api.github.com/gists", {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        description: "Angel AI Sovereign Multi-Cloud Storage Backup",
+        public: false,
+        files,
+      }),
+    });
+  }
 
   if (!res.ok) {
     const errText = await res.text();
-    throw new Error(`GitHub API Error (${res.status}): ${errText}`);
+    const oauthScopes = res.headers.get("X-OAuth-Scopes");
+    throw new Error(formatGistError(res.status, errText, oauthScopes));
   }
 
   const json = await res.json();
-  const newGistId = json.id || trimmedGistId;
+  const newGistId = String(json.id || trimmedGistId || "").trim();
+  if (newGistId) {
+    try {
+      localStorage.setItem("angel_github_secret_gist_id", newGistId);
+    } catch {}
+  }
+
   return {
     success: true,
     gistId: newGistId,
-    message: `Cloud backup stored to GitHub Secret Gist: ${newGistId}`,
+    message: createdNew
+      ? "Created new Secret Gist & Backed up!"
+      : `Cloud backup updated in Secret Gist: ${newGistId}`,
   };
 }
 
@@ -1439,9 +1472,10 @@ export async function restoreFromGitHubGist(
   }
 
   const json = await res.json();
-  const backupFile = json.files?.["angel_ai_full_backup.json"];
+  const backupFile =
+    json.files?.["angel_cloud_backup.json"] || json.files?.["angel_ai_full_backup.json"];
   if (!backupFile || !backupFile.content) {
-    throw new Error("No 'angel_ai_full_backup.json' file found in this Gist.");
+    throw new Error("No 'angel_cloud_backup.json' file found in this Gist.");
   }
 
   const restored = JSON.parse(backupFile.content);

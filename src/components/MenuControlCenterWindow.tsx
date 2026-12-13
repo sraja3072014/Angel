@@ -805,7 +805,7 @@ export function MenuControlCenterWindow({
         });
       }
       setCloudStatus(res.message);
-      showToast("Cloud backup saved to GitHub Gist!");
+      showToast(res.message || "Cloud backup saved to GitHub Gist!");
     } catch (err: any) {
       setCloudStatus(`GitHub Backup error: ${err?.message || err}`);
       showToast(`GitHub Backup error: ${err?.message || err}`);
