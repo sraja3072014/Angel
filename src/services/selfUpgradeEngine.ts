@@ -104,10 +104,10 @@ Return STRICTLY valid JSON:
 export async function applySelfUpgradeDesktop(
   proposal: SelfUpgradeProposal
 ): Promise<SelfUpgradeApplyResult> {
-  // 1. Automatic Git backup commit before modifying workspace
+  // 1. Automatic Git backup commit & safety tag before modifying workspace
   try {
     await invoke("agent_exec_shell", {
-      command: `git add -A && git commit -m "chore: pre-self-upgrade backup (${proposal.id})" || echo "clean"`,
+      command: `git tag -f "angel-pre-${proposal.id}" && (git add -A && git commit -m "chore: pre-self-upgrade backup (${proposal.id})" || echo "clean")`,
     });
   } catch {}
 
@@ -205,6 +205,6 @@ export async function applySelfUpgradeMobileGithub(
   return {
     ok: true,
     mode: "mobile_github",
-    message: `Self-upgrade "${proposal.title}" committed to ${ownerFromSlug}/${repoName} (${proposal.targetPath}) so Desktop & Mobile stay synced!`,
+    message: `Self-upgrade "${proposal.title}" committed to ${ownerFromSlug}/${repoName} (${proposal.targetPath}). Vercel will auto-deploy the upgraded Angel AI in ~60 seconds!`,
   };
 }

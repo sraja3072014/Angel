@@ -1689,9 +1689,9 @@ export default function App() {
       return;
     }
 
-    // Self-Upgrading Angel Engine ("Add [feature] to Angel AI itself")
+    // Self-Upgrading Angel Engine ("Add [feature] to Angel AI" / "Add [feature] to Angel AI itself")
     if (
-      /\b(add|upgrade|modify|update)\b.*\b(to\s+angel(?:\s+ai)?\s+itself|angel\s+ai\s+itself|self[- ]?upgrade)\b|ஏஞ்சல்\s*ஏஐ.*சேர்/i.test(
+      /\b(add|upgrade|modify|update)\b.*\b(to\s+angel(?:\s+ai)?(?:\s+itself)?|angel\s+ai\s+itself|self[- ]?upgrade)\b|ஏஞ்சல்\s*ஏஐ.*சேர்/i.test(
         prompt
       )
     ) {
@@ -4475,6 +4475,14 @@ NEVER produce any Python (.py) code or dependencies.`;
             )}
 
             <div className="flex flex-wrap items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                disabled={selfUpgradeBusy}
+                onClick={() => setSelfUpgradeProposal(null)}
+                className="px-3.5 py-2 rounded-xl bg-white/10 hover:bg-white/20 text-slate-200 text-xs font-bold cursor-pointer"
+              >
+                [ CANCEL ]
+              </button>
               {!isMobileViewport && (
                 <button
                   type="button"
@@ -4534,7 +4542,7 @@ NEVER produce any Python (.py) code or dependencies.`;
                 }}
                 className="px-4 py-2 rounded-xl bg-emerald-500 hover:bg-emerald-400 disabled:opacity-50 text-slate-950 text-xs font-black cursor-pointer"
               >
-                {selfUpgradeBusy ? "Applying & Verifying..." : "[ APPROVE & APPLY UPDATE ]"}
+                {selfUpgradeBusy ? "Applying & Verifying..." : "[ APPROVE & APPLY ]"}
               </button>
             </div>
           </div>
@@ -4545,6 +4553,10 @@ NEVER produce any Python (.py) code or dependencies.`;
         open={showMissionControl}
         onClose={() => setShowMissionControl(false)}
         title={ui.labels.missionControl}
+        onOpenAppBuilder={() => {
+          setShowMissionControl(false);
+          setShowAppBuilder({ open: true, initialPrompt: "" });
+        }}
         onRunTaskPrompt={(p) => handleSendMessage(p)}
         recentActivities={messages
           .filter((m) => m.role === "assistant" && (m.generatedImageUrl || /```/.test(m.text)))
