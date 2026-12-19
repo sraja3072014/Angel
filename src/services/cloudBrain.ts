@@ -79,6 +79,79 @@ export function isGeminiModelName(model: string): boolean {
   return /^(?:models\/)*gemini-/i.test(model.trim());
 }
 
+export function buildGeminiEndpoint(model: string, apiKey: string): string {
+  const cleanKey = apiKey.trim();
+  const cleanModel = model.trim().replace(/^(models\/)+/i, "");
+  if (cleanKey.startsWith("AQ.")) {
+    return `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(
+      cleanModel
+    )}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+  }
+  return `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+    cleanModel
+  )}:generateContent?key=${encodeURIComponent(cleanKey)}`;
+}
+
+export function buildGeminiEndpointFallbacks(model: string, apiKey: string): string[] {
+  const cleanKey = apiKey.trim();
+  const cleanModel = model.trim().replace(/^(models\/)+/i, "");
+  if (cleanKey.startsWith("AQ.")) {
+    return [
+      `https://aiplatform.googleapis.com/v1/publishers/google/models/${encodeURIComponent(
+        cleanModel
+      )}:generateContent?key=${encodeURIComponent(cleanKey)}`,
+      `https://aiplatform.googleapis.com/v1beta1/publishers/google/models/${encodeURIComponent(
+        cleanModel
+      )}:generateContent?key=${encodeURIComponent(cleanKey)}`,
+      `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+        cleanModel
+      )}:generateContent?key=${encodeURIComponent(cleanKey)}`,
+    ];
+  }
+  return [
+    `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(
+      cleanModel
+    )}:generateContent?key=${encodeURIComponent(cleanKey)}`,
+  ];
+}
+
+export async function callGeminiGenerateContent(
+  model: string,
+  apiKey: string,
+  bodyPayload: Record<string, any>,
+  timeoutMs = 45000
+): Promise<any> {
+  const endpoints = buildGeminiEndpointFallbacks(model, apiKey);
+  let lastErr = "Gemini request failed";
+  for (const endpoint of endpoints) {
+    const res = await fetchWithTimeout(
+      endpoint,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(bodyPayload),
+      },
+      timeoutMs
+    );
+    if (res.ok) {
+      return await res.json();
+    }
+    const errJson = await res.json().catch(() => ({}));
+    const errMsg = errJson?.error?.message || `HTTP ${res.status}`;
+    lastErr = errMsg;
+    if (
+      res.status === 404 ||
+      res.status === 400 ||
+      res.status === 401 ||
+      /api key not valid/i.test(errMsg)
+    ) {
+      continue;
+    }
+    throw new Error(errMsg);
+  }
+  throw new Error(lastErr);
+}
+
 function isLegacyGeminiModel(model: string): boolean {
   const cleanModel = model.trim().replace(/^(models\/)+/i, "");
   return /^gemini-2\.(?:0|5)(?:-|$)/i.test(cleanModel);
@@ -883,33 +956,27 @@ export async function testProviderConnection(provider: AIProviderConfig): Promis
       let lastErrMessage = "";
       for (const modelName of modelsToTry) {
         try {
-          const res = await fetchWithTimeout(
-            `https://generativelanguage.googleapis.com/v1beta/models/${modelName}:generateContent?key=${encodeURIComponent(trimmedKey)}`,
-            {
-              method: "POST",
-              headers: { "Content-Type": "application/json" },
-              body: JSON.stringify({
-                contents: [{ parts: [{ text: "ping" }] }],
-              }),
-            },
+          await callGeminiGenerateContent(
+            modelName,
+            trimmedKey,
+            { contents: [{ parts: [{ text: "ping" }] }] },
             8000
           );
           const latencyMs = Math.round(performance.now() - startTime);
-          if (res.ok) {
-            return {
-              ok: true,
-              message: modelName === autoModel ? `Connected • ${latencyMs}ms (${modelName})` : `Connected (${modelName} fallback) • ${latencyMs}ms`,
-              latencyMs,
-              models: liveModels.length > 0 ? liveModels : undefined,
-            };
-          }
-          const err = await res.json().catch(() => ({}));
-          lastErrMessage = err?.error?.message || `HTTP ${res.status}`;
-          if (res.status === 503 || res.status === 429 || lastErrMessage.toLowerCase().includes("high demand")) {
-            console.warn(`Gemini model ${modelName} busy/high demand. Cascading to fallback model...`);
+          return {
+            ok: true,
+            message:
+              modelName === autoModel
+                ? `Connected! • ${latencyMs}ms (${modelName})`
+                : `Connected! (${modelName} fallback) • ${latencyMs}ms`,
+            latencyMs,
+            models: liveModels.length > 0 ? liveModels : undefined,
+          };
+        } catch (err: any) {
+          lastErrMessage = err?.message || "Connection failed";
+          if (trimmedKey.startsWith("AQ.")) {
             continue;
           }
-        } catch {
           try {
             const ai = new GoogleGenAI({ apiKey: trimmedKey });
             const pingPromise = ai.models.generateContent({
@@ -923,12 +990,15 @@ export async function testProviderConnection(provider: AIProviderConfig): Promis
             const latencyMs = Math.round(performance.now() - startTime);
             return {
               ok: true,
-              message: modelName === autoModel ? `Connected • ${latencyMs}ms (${modelName})` : `Connected (${modelName} fallback) • ${latencyMs}ms`,
+              message:
+                modelName === autoModel
+                  ? `Connected! • ${latencyMs}ms (${modelName})`
+                  : `Connected! (${modelName} fallback) • ${latencyMs}ms`,
               latencyMs,
               models: liveModels.length > 0 ? liveModels : undefined,
             };
           } catch (e: any) {
-            lastErrMessage = e?.message || "SDK error";
+            lastErrMessage = e?.message || lastErrMessage;
             continue;
           }
         }
@@ -1363,6 +1433,8 @@ export async function backupToGitHubGist(
   const payload = {
     angel_chat_sessions: localStorage.getItem("angel_chat_sessions") || "[]",
     angel_memory: localStorage.getItem("angel_ram_memory_v3") || "{}",
+    angel_session_summaries: localStorage.getItem("angel_session_summaries") || "{}",
+    angel_user_facts: localStorage.getItem("angel_user_facts") || "{}",
     angel_workshop_builds: localStorage.getItem("angel_workshop_builds") || "[]",
     angel_ai_brain_config: localStorage.getItem("angel_ai_brain_config") || "{}",
     backup_timestamp: new Date().toISOString(),
@@ -1484,6 +1556,12 @@ export async function restoreFromGitHubGist(
   }
   if (restored.angel_memory) {
     localStorage.setItem("angel_ram_memory_v3", restored.angel_memory);
+  }
+  if (restored.angel_session_summaries) {
+    localStorage.setItem("angel_session_summaries", restored.angel_session_summaries);
+  }
+  if (restored.angel_user_facts) {
+    localStorage.setItem("angel_user_facts", restored.angel_user_facts);
   }
   if (restored.angel_workshop_builds) {
     localStorage.setItem("angel_workshop_builds", restored.angel_workshop_builds);
@@ -2015,10 +2093,44 @@ Never use destructive commands (rm, del, format).`;
 
     // Try keys sequentially if 429 occurs
     for (const apiKey of candidateKeys) {
-      const ai = new GoogleGenAI({ apiKey });
+      const cleanApiKey = apiKey.trim();
+      const ai = new GoogleGenAI({ apiKey: cleanApiKey });
 
       for (const model of ladder) {
         try {
+          // Vertex AI Express keys (AQ.) must route through aiplatform.googleapis.com REST endpoints
+          if (cleanApiKey.startsWith("AQ.")) {
+            const liveNow = new Date();
+            const liveSystemInstruction = `${systemInstruction}\n\nCurrent Device Local Time: ${liveNow.toLocaleTimeString(
+              [],
+              { hour: "2-digit", minute: "2-digit", hour12: true }
+            )} (${liveNow.toDateString()})`;
+            const bodyPayload: Record<string, any> = {
+              systemInstruction: { parts: [{ text: liveSystemInstruction }] },
+              contents: [{ role: "user", parts: contentParts }],
+              ...(needsGoogleSearch ? { tools: [{ google_search: {} }] } : {}),
+            };
+            let data: any;
+            try {
+              data = await callGeminiGenerateContent(model, cleanApiKey, bodyPayload, 30000);
+            } catch {
+              if (needsGoogleSearch) {
+                delete bodyPayload.tools;
+                data = await callGeminiGenerateContent(model, cleanApiKey, bodyPayload, 30000);
+              } else {
+                throw new Error("Vertex AI Express request failed");
+              }
+            }
+            const parts: any[] = data?.candidates?.[0]?.content?.parts || [];
+            const rawReply = parts.map((p) => p?.text || "").join("").trim();
+            if (rawReply) {
+              const displayClean = rawReply.replace(/\[ACTION:[^\]]+\]/g, "").trim();
+              options?.onChunk?.(displayClean);
+              return rawReply;
+            }
+            continue;
+          }
+
           let accumulated = "";
           let firstSentenceSpoken = false;
           const groundingLinks: Array<{ title: string; uri: string }> = [];

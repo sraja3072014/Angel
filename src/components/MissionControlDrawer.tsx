@@ -29,6 +29,7 @@ interface MissionControlDrawerProps {
   recentActivities: RecentActivityItem[];
   onRunTaskPrompt?: (prompt: string) => void;
   onOpenAppBuilder?: () => void;
+  onOpenAgencyHub?: () => void;
 }
 
 const TASKS_KEY = "angel_mission_tasks";
@@ -41,6 +42,7 @@ export const MissionControlDrawer: React.FC<MissionControlDrawerProps> = ({
   recentActivities,
   onRunTaskPrompt,
   onOpenAppBuilder,
+  onOpenAgencyHub,
 }) => {
   const [tasks, setTasks] = useState<MissionTask[]>(() => {
     try {
@@ -120,16 +122,28 @@ export const MissionControlDrawer: React.FC<MissionControlDrawerProps> = ({
         </div>
 
         <div className="flex-1 overflow-y-auto p-4 space-y-4 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
-          {onOpenAppBuilder && (
-            <button
-              type="button"
-              onClick={onOpenAppBuilder}
-              className="w-full py-2.5 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-xs font-extrabold flex items-center justify-center gap-2 transition cursor-pointer"
-            >
-              <ExternalLink size={14} />
-              <span>Open App &amp; APK Builder Studio</span>
-            </button>
-          )}
+            <div className="flex flex-wrap gap-2">
+              {onOpenAppBuilder && (
+                <button
+                  type="button"
+                  onClick={onOpenAppBuilder}
+                  className="flex-1 min-w-[140px] py-2.5 px-3 rounded-xl bg-emerald-500/15 hover:bg-emerald-500/25 border border-emerald-400/40 text-emerald-200 text-xs font-extrabold flex items-center justify-center gap-2 transition cursor-pointer"
+                >
+                  <ExternalLink size={14} />
+                  <span>App &amp; APK Builder</span>
+                </button>
+              )}
+              {onOpenAgencyHub && (
+                <button
+                  type="button"
+                  onClick={onOpenAgencyHub}
+                  className="flex-1 min-w-[140px] py-2.5 px-3 rounded-xl bg-cyan-500/15 hover:bg-cyan-500/25 border border-cyan-400/40 text-cyan-200 text-xs font-extrabold flex items-center justify-center gap-2 transition cursor-pointer"
+                >
+                  <ExternalLink size={14} />
+                  <span>Agency Specialists</span>
+                </button>
+              )}
+            </div>
           {/* Card 1: Quick Tasks & Reminders */}
           <div className="rounded-2xl bg-white/[0.04] border border-white/10 p-3.5 space-y-2.5">
             <div className="flex items-center gap-2 text-xs font-extrabold text-cyan-300 uppercase tracking-wider">

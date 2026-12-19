@@ -77,6 +77,19 @@ import { HoloEarthStage } from "./components/HoloEarthStage";
 import { GeminiSidebar, ChatSession } from "./components/GeminiSidebar";
 import { ChatHistoryDrawer } from "./components/ChatHistoryDrawer";
 import { AppBuilderStudio } from "./components/AppBuilderStudio";
+import { AgencyHubModal } from "./components/AgencyHubModal";
+import {
+  AgencySpecialist,
+  autoMatchSpecialistForPrompt,
+  getActiveSpecialist,
+  isAutoMatchSpecialistEnabled,
+  setActiveSpecialist,
+} from "./services/agencyAgentsService";
+import {
+  buildMemoryContext,
+  extractAndPersistFactsFromPrompt,
+} from "./services/memoryEngine";
+import { routeTask, SupervisorRouteResult } from "./services/supervisorRouter";
 import {
   SelfUpgradeProposal,
   applySelfUpgradeDesktop,
@@ -381,6 +394,11 @@ export default function App() {
   const [showLibraryModal, setShowLibraryModal] = useState(false);
   const [showSearchModal, setShowSearchModal] = useState(false);
   const [showHistoryDrawer, setShowHistoryDrawer] = useState(false);
+  const [showAgencyHub, setShowAgencyHub] = useState(false);
+  const [activeSpecialist, setActiveSpecialistState] = useState<AgencySpecialist | null>(() =>
+    getActiveSpecialist()
+  );
+  const [activeRouteBadge, setActiveRouteBadge] = useState<SupervisorRouteResult | null>(null);
   const [editingMessageId, setEditingMessageId] = useState<string | null>(null);
   const [showAppBuilder, setShowAppBuilder] = useState<{ open: boolean; initialPrompt: string }>({
     open: false,
@@ -2761,11 +2779,28 @@ NEVER produce any Python (.py) code or dependencies.`;
       const isCodingQuery =
         /கோடு\s*எழுது|fix\s*code\s*error|\b(write\s*code|fix\s*(?:this\s*)?code|debug\s*code)\b/i.test(prompt);
       recordContextFromPrompt(isCodingQuery ? "coding" : "chat", prompt);
+      extractAndPersistFactsFromPrompt(prompt);
+
+      const hasActiveAttachment = Boolean(
+        pendingAttachment?.dataUrl || creativeStudio?.uploadedDataUrl || lastUploadedImageDataUrl
+      );
+      const supervisorRoute = routeTask(prompt, hasActiveAttachment);
+      setActiveRouteBadge(supervisorRoute);
+
       const sharedMemBlock = formatSharedMemoryPrompt();
+      const threeTierMemory = buildMemoryContext(messages, currentSessionId || "default");
       const promptWithMemory = sharedMemBlock ? `${sharedMemBlock}\n\n${prompt}` : prompt;
+
+      const effectiveSpecialist =
+        activeSpecialist ||
+        (isAutoMatchSpecialistEnabled() ? autoMatchSpecialistForPrompt(prompt) : null);
+      const specialistPrompt =
+        effectiveSpecialist?.markdown || supervisorRoute.systemPrompt || "";
+      const combinedSystemOverride = [specialistPrompt, threeTierMemory].filter(Boolean).join("\n\n");
 
       const queryPromise = brain.askGemini(promptWithMemory, {
         screenBase64: screenB64,
+        ...(combinedSystemOverride ? { systemInstructionOverride: combinedSystemOverride } : {}),
         onChunk: (chunk) => {
           latestChunk = chunk;
           if (chunkRafId === null) {
@@ -3056,6 +3091,30 @@ NEVER produce any Python (.py) code or dependencies.`;
 
           {/* Right actions (Clean & Uncluttered Core Session/Window Controls) */}
           <div className="flex items-center gap-2">
+            {/* Auto-Route Active Specialist Badge */}
+            {activeRouteBadge && activeRouteBadge.specialist !== "general" && (
+              <span className="hidden lg:inline-flex items-center px-2.5 py-1 rounded-full bg-purple-500/15 border border-purple-400/40 text-[10.5px] font-bold text-purple-200">
+                Active: {activeRouteBadge.label}
+              </span>
+            )}
+
+            {/* Agency Specialists Hub Quick Launch */}
+            <button
+              type="button"
+              onClick={() => setShowAgencyHub(true)}
+              title="Agency Specialists Hub (Markdown AI Roles)"
+              className={`px-2.5 py-1.5 rounded-full border text-xs font-bold flex items-center gap-1.5 transition cursor-pointer ${
+                activeSpecialist
+                  ? "bg-cyan-500/20 border-cyan-400/50 text-cyan-200"
+                  : "bg-white/5 hover:bg-white/10 border-white/10 text-slate-200"
+              }`}
+            >
+              <Users size={13} className="text-cyan-400" />
+              <span className="hidden md:inline">
+                {activeSpecialist ? activeSpecialist.name : "Specialists"}
+              </span>
+            </button>
+
             {/* Autonomous App & APK Builder Quick Launch */}
             <button
               type="button"
@@ -3540,6 +3599,24 @@ NEVER produce any Python (.py) code or dependencies.`;
                     </button>
                   </div>
                 )}
+              </div>
+            )}
+            {activeSpecialist && (
+              <div className="flex items-center justify-between px-3 py-1 rounded-xl bg-emerald-500/15 border border-emerald-400/35 text-[11px] text-emerald-200">
+                <span>
+                  Active Specialist: <strong>{activeSpecialist.name}</strong> ({activeSpecialist.category})
+                </span>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setActiveSpecialist(null);
+                    setActiveSpecialistState(null);
+                  }}
+                  className="p-0.5 rounded hover:bg-white/10 text-emerald-100"
+                  title="Deactivate specialist"
+                >
+                  <X size={12} />
+                </button>
               </div>
             )}
             {editingMessageId && (
@@ -4414,6 +4491,26 @@ NEVER produce any Python (.py) code or dependencies.`;
         onOpenLibrary={() => setShowLibraryModal(true)}
       />
 
+      <AgencyHubModal
+        open={showAgencyHub}
+        onClose={() => setShowAgencyHub(false)}
+        activeSpecialist={activeSpecialist}
+        onSpecialistActivated={(s) => setActiveSpecialistState(s)}
+        brain={brain}
+        onSendPipelineResultToChat={(summary) => {
+          setMessages((prev) => [
+            ...prev,
+            {
+              id: `assistant_pipeline_${Date.now()}`,
+              role: "assistant",
+              text: summary,
+              actionExecuted: "Agency Multi-Agent Pipeline",
+              timestamp: formattedTime,
+            },
+          ]);
+        }}
+      />
+
       <AppBuilderStudio
         open={showAppBuilder.open}
         onClose={() => setShowAppBuilder({ open: false, initialPrompt: "" })}
@@ -4556,6 +4653,10 @@ NEVER produce any Python (.py) code or dependencies.`;
         onOpenAppBuilder={() => {
           setShowMissionControl(false);
           setShowAppBuilder({ open: true, initialPrompt: "" });
+        }}
+        onOpenAgencyHub={() => {
+          setShowMissionControl(false);
+          setShowAgencyHub(true);
         }}
         onRunTaskPrompt={(p) => handleSendMessage(p)}
         recentActivities={messages

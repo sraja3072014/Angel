@@ -1,6 +1,7 @@
-import { GoogleGenAI } from "@google/genai";
 import { invoke } from "@tauri-apps/api/core";
 import { extractKeysList, loadAIProviders, loadAngelConfig, loadCloudStorageConfig } from "./cloudBrain";
+import { callGeminiGenerateContent } from "./geminiClient";
+import { getActiveSpecialist } from "./agencyAgentsService";
 
 export interface GeneratedProjectFile {
   path: string;
@@ -91,18 +92,18 @@ export async function generateGeminiJsonWithMainClient(
 
   let lastErr = "Gemini request failed.";
   for (const apiKey of candidateKeys) {
-    const ai = new GoogleGenAI({ apiKey });
     for (const model of models) {
       try {
-        const res = await ai.models.generateContent({
-          model,
-          contents: promptText,
-          config: {
-            ...(systemInstruction ? { systemInstruction } : {}),
-            responseMimeType: "application/json",
-          },
-        });
-        const rawText = (res.text || "").trim();
+        const bodyPayload: Record<string, any> = {
+          ...(systemInstruction
+            ? { systemInstruction: { parts: [{ text: systemInstruction }] } }
+            : {}),
+          contents: [{ role: "user", parts: [{ text: promptText }] }],
+          generationConfig: { responseMimeType: "application/json" },
+        };
+        const data = await callGeminiGenerateContent(model, apiKey, bodyPayload, 45000);
+        const parts: any[] = data?.candidates?.[0]?.content?.parts || [];
+        const rawText = parts.map((p) => p?.text || "").join("").trim();
         const clean = rawText.replace(/^```json\s*/i, "").replace(/```$/i, "").trim();
         if (clean) return JSON.parse(clean);
       } catch (err: any) {
@@ -181,7 +182,11 @@ jobs:
 }
 
 export async function generateAppProjectWithGemini(userPrompt: string): Promise<GeneratedProjectSpec> {
-  const systemPrompt = `You are a Principal Full-Stack Mobile Architect.
+  const activeSpec = getActiveSpecialist();
+  const specialistHint = activeSpec
+    ? `\n\nActive Agency Specialist Persona (${activeSpec.name}):\n${activeSpec.markdown}\nApply this specialist's standards to the generated app.`
+    : "";
+  const systemPrompt = `You are a Principal Full-Stack Mobile Architect.${specialistHint}
 Design and generate a complete, self-contained, production-ready React + TypeScript + Tailwind + Capacitor Android app for the user's request.
 Return STRICTLY valid JSON (no markdown fences) with this exact schema:
 {
